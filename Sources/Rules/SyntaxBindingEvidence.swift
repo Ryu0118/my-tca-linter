@@ -82,6 +82,12 @@ enum SyntaxBindingEvidence {
         return false
     }
 
+    /// Related nominal declarations and same-file extensions can share member names.
+    static func declaresInScope(_ name: String, scope: Syntax) -> Bool {
+        directDeclarations(in: scope).contains { declaresName($0, name: name) }
+            || parameterNames(in: scope).contains(name)
+    }
+
     private static func directDeclarations(in syntax: Syntax) -> [DeclSyntax] {
         let declarations: [DeclSyntax]
         if let file = syntax.as(SourceFileSyntax.self) {
@@ -159,6 +165,14 @@ enum SyntaxBindingEvidence {
     }
 
     private static func patternBindings(in syntax: Syntax) -> Set<String> {
+        // Guard bindings survive the guard statement in its enclosing block.
+        if let statements = syntax.as(CodeBlockSyntax.self)?.statements
+            ?? syntax.as(ClosureExprSyntax.self)?.statements {
+            return Set(statements.flatMap { item -> [String] in
+                guard let statement = item.item.as(GuardStmtSyntax.self) else { return [] }
+                return Array(conditionNames(statement.conditions))
+            })
+        }
         if let forStatement = syntax.as(ForStmtSyntax.self) {
             return identifierNames(in: Syntax(forStatement.pattern))
         }

@@ -78,6 +78,42 @@ This command is explicit rather than a normal per-file lint rule because the res
 multiple source and test files. It avoids the per-file cache so changing a fixture or reducer cannot
 reuse stale cross-file evidence. Ordinary lint invocations and their YAML configuration are unchanged.
 
+## Use case test isolation audit (opt-in)
+
+Use this cross-file audit in addition to TestStore endpoint-injection analysis when testing
+dependency-backed use cases:
+
+```bash
+my-tca-linter usecase-test-isolation-audit \
+  --source Sources/ExampleUseCase \
+  --source Sources/ExampleUseCaseLive \
+  --test Tests/ExampleUseCaseLiveTests
+```
+
+A `static let liveValue = .live()` can keep a single actor alive for the process. If that actor
+has stored `@Dependency` properties, its identity, mutable state, and captured initial dependency
+fallback can be reused between tests. Current dependency overrides may still take precedence;
+a singleton is a risk, not proof that a particular test must fail.
+
+The audit only reports a direct, unqualified `SomeUseCase.liveValue` reference in supplied test
+sources when it has positive evidence in supplied production sources: one unambiguous file-scope
+`@DependencyClient struct SomeUseCase`, a `DependencyKey` extension containing the static
+`let liveValue` initialized by a zero-argument `.live()` / `Self.live()`, and a factory returning
+`Self` with a closure capturing a locally constructed nested actor with stored `@Dependency`.
+Use a fresh `.live()` inside each test's `withDependencies` operation. Direct stateless
+closure-valued live values, computed properties, unproven actor captures, source ambiguity,
+and recognizable lexical shadows do not produce findings. This syntax-only analysis cannot
+resolve imported overloads, type aliases, conditional compilation choices, or module-qualified
+test references. Supply the relevant interface, implementation, and tests together.
+
+Use `--format json` for findings and counts (`provenSingletonTypes`, `candidateReferences`,
+`unprovenReferences`). Findings are advisory by default; `--fail-on-findings` returns exit 1
+only when there are findings. An unproven reference alone is not a failure and does not mean
+the reference is safe. Invalid arguments, unreadable inputs, or invalid Swift syntax return 2.
+The command reads sources without changing them and deliberately does not use the per-file lint
+cache. It is separate from `dependency-audit` so singleton evidence never changes endpoint
+injection counts.
+
 ## Compiler build-cost audit (opt-in)
 
 Profiling actual compiler work and detecting risky source structures are different tasks.
@@ -136,6 +172,9 @@ on regular production builds.
 | `tca-run-single-dependency-call` | error | Flags a `.run` effect that performs more than one UseCase/Client call inside a TCA Reducer |
 | `tca-action-case-convention` | error | Flags root Reducer `Action` cases that are neither a category (`view`/`internalAction`/`delegate`), a child Reducer scope, a presentation, nor the `BindableAction` binding requirement |
 | `tca-explicit-reduce-types-in-composition` | error | Requires explicit typing for large inferred `Reduce` closures composed with `.ifLet` |
+| `tca-state-deterministic-defaults` | error | Flags direct wall-clock Date and random UUID defaults on stored reducer State properties |
+| `tca-reducer-macro-legacy-arguments` | warning | Flags deprecated `@Reducer(state:/action:)` syntax |
+| `tca-reducer-macro-public-extension` | error | Requires explicit access on `@Reducer` enums directly inside public extensions |
 
 ### tca-binding-anti-pattern
 
@@ -384,6 +423,104 @@ resolve type aliases or computed key paths, recognize other modifier kinds, or i
 reducer extensions. The thresholds identify candidate inference patterns;
 passing the rule does not guarantee a fast compile. The separate `build-cost-audit` command
 consumes actual compiler measurements.
+
+### tca-state-deterministic-defaults
+
+A reducer's stored State defaults should not directly sample the wall clock or generate a random
+identifier. Otherwise independently constructed expected and actual states can differ, even when
+a test injects a date or UUID dependency. The rule recognizes `Date()`, `UUID()`, `Date.now`,
+their Foundation-qualified forms, and `.now` with an explicit Date or Foundation.Date annotation.
+
+Only direct nonstatic stored properties in a recognizable reducer's State (including a
+same-file reducer extension or explicitly observable state nested in a recognizable reducer) are
+checked. Explicit initializer arguments, fixed literals, injected values, indirect expressions,
+and computed properties are not flagged. Unqualified Foundation names require a Foundation
+import, and obvious lexical shadows withhold a diagnostic. This does not resolve imported
+overloads, aliases, or arbitrary initializer expressions.
+
+```swift
+// ❌
+@Reducer
+struct Editor {
+    @ObservableState
+    struct State {
+        var createdAt = Date.now
+        let id = UUID()
+    }
+}
+
+// ✅ supply values created at the dependency boundary
+@Reducer
+struct Editor {
+    @ObservableState
+    struct State {
+        var createdAt: Date
+        let id: UUID
+    }
+    // Construct State using injected date/uuid dependencies in the caller.
+}
+```
+
+The rule has no autofix because the appropriate injection boundary and initializer call sites are
+application-specific. Set `severity: warning` under the rule's YAML `args` for advisory use.
+
+### tca-reducer-macro-legacy-arguments
+
+Warns on the deprecated TCA `@Reducer(state:/action:)` overload. It checks actual argument
+labels on an imported or explicitly module-qualified TCA macro, not occurrences in comments,
+strings, or nested argument expressions. Obvious local macro shadows are ignored. Preserve the
+generated conformances when moving them to explicit extensions:
+
+```swift
+// ❌ (warning by default)
+@Reducer(state: .equatable, action: .sendable)
+enum Destination {
+    case detail(Detail)
+}
+
+// ✅
+@Reducer
+enum Destination {
+    case detail(Detail)
+}
+
+extension Destination.State: Equatable {}
+extension Destination.Action: Sendable {}
+```
+
+Legacy projects can adopt the default advisory warning without breaking existing code, then
+choose `args: { severity: error }` after migration. No autofix is provided because preserving
+the intended conformance and visibility requires source context.
+
+### tca-reducer-macro-public-extension
+
+The TCA macro inspects the reducer enum's own access modifiers when synthesizing members. An
+enum with only inherited public visibility from an enclosing extension can synthesize internal
+members and fail protocol conformance. Declare the intended visibility explicitly:
+
+```swift
+// ❌
+public extension Portal {
+    @Reducer
+    enum Destination {
+        case detail(Detail)
+    }
+}
+
+// ✅
+public extension Portal {
+    @Reducer
+    public enum Destination {
+        case detail(Detail)
+    }
+}
+```
+
+The rule detects only an imported or module-qualified TCA macro on an implicit-access enum directly
+inside a public extension. It does not flag explicitly declared access, other declaration kinds,
+nested types with different access, or nonpublic extensions. No autofix is supplied; the intended
+access may not be public API. The default is error and YAML `args: { severity: warning }` is
+supported.
 
 ## Usage
 

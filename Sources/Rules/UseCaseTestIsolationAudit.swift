@@ -208,6 +208,9 @@ private final class UseCaseDeclarationCollector: SyntaxVisitor {
 
     private func provesDependencyCapturingSingleton(in node: ExtensionDeclSyntax) -> Bool {
         let members = node.memberBlock.members
+        guard node.genericWhereClause == nil,
+              !members.contains(where: { $0.decl.is(IfConfigDeclSyntax.self) })
+        else { return false }
         let liveValues = members.compactMap { $0.decl.as(VariableDeclSyntax.self) }
             .filter { variable in variable.bindings.contains { bindingName($0) == "liveValue" } }
         let factories = members.compactMap { $0.decl.as(FunctionDeclSyntax.self) }
@@ -228,7 +231,11 @@ private final class UseCaseDeclarationCollector: SyntaxVisitor {
         // Require a single straight-line return of Self from this factory. Branched or
         // indirectly built values are not a proven singleton capture.
         let returns = body.statements.compactMap { $0.item.as(ReturnStmtSyntax.self) }
-        guard returns.count == 1, let statement = body.statements.last,
+        guard returns.count == 1,
+              body.statements.dropLast().allSatisfy({
+                  $0.item.as(VariableDeclSyntax.self)?.bindingSpecifier.tokenKind == .keyword(.let)
+              }),
+              let statement = body.statements.last,
               let returnStatement = statement.item.as(ReturnStmtSyntax.self),
               let returned = returnStatement.expression?.as(FunctionCallExprSyntax.self),
               SyntaxBindingEvidence.expressionName(returned.calledExpression) == "Self"

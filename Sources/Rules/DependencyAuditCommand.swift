@@ -58,7 +58,7 @@ public enum DependencyAuditCommand {
         }
     }
 
-    private static func readFiles(_ paths: [String]) throws -> [DependencyAuditSource] {
+    static func readFiles(_ paths: [String]) throws -> [DependencyAuditSource] {
         var result: [DependencyAuditSource] = []
         var seen: Set<String> = []
         for path in paths {

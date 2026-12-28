@@ -11,7 +11,7 @@ let tcaStateDeterministicDefaultsRule = ParameterizedRule(
     collector.walk(file)
     let visitor = DeterministicStateDefaultsVisitor(
         context: context, evidence: evidence, reducerNames: collector.names,
-        importedFoundation: SyntaxBindingEvidence.imports(file, module: "Foundation"),
+        relatedMemberShadows: collector.memberShadows, importedFoundation: SyntaxBindingEvidence.imports(file, module: "Foundation"),
         severity: arguments.severity
     )
     visitor.walk(file)
@@ -20,7 +20,13 @@ let tcaStateDeterministicDefaultsRule = ParameterizedRule(
 /// Only file-scope or unambiguous nested declarations can be resolved from a same-file extension.
 private final class DeterministicStateReducerCollector: SyntaxVisitor {
     let evidence: TCAMacroEvidence
-    var names = Set<String>()
+    private var reducerCandidates = Set<String>()
+    private var nominalCounts: [String: Int] = [:]
+    var memberShadows: [String: Set<String>] = [:]
+
+    var names: Set<String> {
+        Set(reducerCandidates.filter { nominalCounts[$0] == 1 })
+    }
 
     init(evidence: TCAMacroEvidence) {
         self.evidence = evidence
@@ -42,14 +48,24 @@ private final class DeterministicStateReducerCollector: SyntaxVisitor {
         return .visitChildren
     }
 
+    override func visit(_ node: ActorDeclSyntax) -> SyntaxVisitorContinueKind {
+        collect(node)
+        return .visitChildren
+    }
+
     override func visit(_ node: ExtensionDeclSyntax) -> SyntaxVisitorContinueKind {
         collect(node)
         return .visitChildren
     }
 
     private func collect(_ node: some DeclGroupSyntax) {
-        if evidence.isReducer(node), let name = ReducerSyntaxContext.qualifiedName(of: Syntax(node)) {
-            names.insert(name)
+        let syntax = Syntax(node)
+        guard let name = ReducerSyntaxContext.qualifiedName(of: syntax) else { return }
+        if !syntax.is(ExtensionDeclSyntax.self) { nominalCounts[name, default: 0] += 1 }
+        if evidence.isReducer(node) { reducerCandidates.insert(name) }
+        let relevantNames = ["Date", "UUID", "Foundation"]
+        for shadow in relevantNames where SyntaxBindingEvidence.declaresInScope(shadow, scope: syntax) {
+            memberShadows[name, default: []].insert(shadow)
         }
     }
 }
@@ -58,16 +74,18 @@ private final class DeterministicStateDefaultsVisitor: SyntaxVisitor {
     let context: LintContext
     let evidence: TCAMacroEvidence
     let reducerNames: Set<String>
+    let relatedMemberShadows: [String: Set<String>]
     let importedFoundation: Bool
     let severity: Severity
 
     init(
         context: LintContext, evidence: TCAMacroEvidence, reducerNames: Set<String>,
-        importedFoundation: Bool, severity: Severity
+        relatedMemberShadows: [String: Set<String>], importedFoundation: Bool, severity: Severity
     ) {
         self.context = context
         self.evidence = evidence
         self.reducerNames = reducerNames
+        self.relatedMemberShadows = relatedMemberShadows
         self.importedFoundation = importedFoundation
         self.severity = severity
         super.init(viewMode: .sourceAccurate)
@@ -95,9 +113,12 @@ private final class DeterministicStateDefaultsVisitor: SyntaxVisitor {
         }), let parent = SyntaxBindingEvidence.enclosingGroup(of: state) else {
             return false
         }
-        if let group = parent.asProtocol(DeclGroupSyntax.self), evidence.isReducer(group) { return true }
-        guard let ext = parent.as(ExtensionDeclSyntax.self),
-              let name = SyntaxBindingEvidence.typeName(ext.extendedType) else { return false }
+        if !parent.is(ExtensionDeclSyntax.self),
+           let group = parent.asProtocol(DeclGroupSyntax.self), evidence.isReducer(group) { return true }
+        guard let name = ReducerSyntaxContext.qualifiedName(of: parent) else { return false }
+        // An original State can belong to a same-file conformance extension, and a
+        // separate State declaration can belong to the original reducer. Ambiguous
+        // conditional alternatives are deliberately not considered a proven identity.
         return reducerNames.contains(name)
     }
 
@@ -126,8 +147,22 @@ private final class DeterministicStateDefaultsVisitor: SyntaxVisitor {
 
     private func isFoundationType(_ spelling: String, at node: some SyntaxProtocol) -> Bool {
         if spelling.hasPrefix("Foundation.") {
-            return !SyntaxBindingEvidence.isShadowed("Foundation", at: node)
+            return !isShadowed("Foundation", at: node)
         }
-        return importedFoundation && !SyntaxBindingEvidence.isShadowed(spelling, at: node)
+        return importedFoundation && !isShadowed(spelling, at: node)
+    }
+
+    private func isShadowed(_ name: String, at node: some SyntaxProtocol) -> Bool {
+        if SyntaxBindingEvidence.isShadowed(name, at: node) { return true }
+        var parent = node.parent
+        while let syntax = parent {
+            if syntax.asProtocol(DeclGroupSyntax.self) != nil,
+               let qualified = ReducerSyntaxContext.qualifiedName(of: syntax),
+               relatedMemberShadows[qualified]?.contains(name) == true {
+                return true
+            }
+            parent = syntax.parent
+        }
+        return false
     }
 }

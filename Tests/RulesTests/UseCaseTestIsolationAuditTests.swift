@@ -282,4 +282,81 @@ struct UseCaseTestIsolationAuditTests {
         let finding = try #require(report.findings.first)
         #expect(finding.line == 6)
     }
+
+    @Test("Guard-bound local names shadow the source type for the rest of the test's lexical scope")
+    func excludesGuardShadow() {
+        let report = audit("""
+        func helper() {
+            guard let FetchUseCase = fake else { return }
+            _ = FetchUseCase.liveValue
+        }
+        """)
+        #expect(report.provenSingletonTypes == 1)
+        #expect(report.findings.isEmpty)
+    }
+
+    @Test("Guard shadowing in a returned factory closure is not capture of the persistent actor")
+    func rejectsGuardShadowedActor() {
+        let implementation = Self.liveExtension.replacingOccurrences(
+            of: "return Self(fetch: { await actor.fetch() })",
+            with: "return Self(fetch: { guard let actor = another else { return 0 }; return await actor.fetch() })"
+        )
+        let report = audit("let subject = FetchUseCase.liveValue", implementation: implementation)
+        #expect(report.provenSingletonTypes == 0)
+        #expect(report.candidateReferences == 1)
+        #expect(report.unprovenReferences == 1)
+        #expect(report.findings.isEmpty)
+    }
+
+    @Test("An early return before actor creation makes live factory capture unproven")
+    func rejectsConditionalFactoryReturn() {
+        let implementation = Self.liveExtension.replacingOccurrences(
+            of: "let actor = LiveActor()",
+            with: "if flag { return Self(fetch: { 1 }) }; let actor = LiveActor()"
+        )
+        let report = audit("let subject = FetchUseCase.liveValue", implementation: implementation)
+        #expect(report.provenSingletonTypes == 0)
+        #expect(report.candidateReferences == 1)
+        #expect(report.unprovenReferences == 1)
+        #expect(report.findings.isEmpty)
+    }
+
+    @Test("Conditional alternate live definitions make a source conformance ambiguous", arguments: [
+        Self.liveExtension.replacingOccurrences(
+            of: "static let liveValue: Self = .live()",
+            with: """
+            #if FEATURE_A
+            static let liveValue: Self = .live()
+            #else
+            static let liveValue: Self = Self(fetch: { 1 })
+            #endif
+            """
+        ),
+        Self.liveExtension.replacingOccurrences(
+            of: "static let liveValue: Self = .live()",
+            with: """
+            static let liveValue: Self = .live()
+            #if FEATURE_A
+            static let liveValue: Self = Self(fetch: { 1 })
+            #endif
+            """
+        ),
+        Self.liveExtension.replacingOccurrences(
+            of: "private actor LiveActor {",
+            with: """
+            #if FEATURE_A
+            static func live() -> Self { Self(fetch: { 1 }) }
+            #endif
+            private actor LiveActor {
+            """
+        ),
+    ])
+    func rejectsConditionalAlternateDefinitions(implementation: String) {
+        let report = audit("let subject = FetchUseCase.liveValue", implementation: implementation)
+        #expect(report.provenSingletonTypes == 0)
+        #expect(report.candidateReferences == 1)
+        #expect(report.unprovenReferences == 1)
+        #expect(report.findings.isEmpty)
+    }
+
 }

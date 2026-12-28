@@ -143,6 +143,87 @@ struct TCAStateDeterministicDefaultsRuleTests {
         #expect(rule.lint(source: source).count == 1)
     }
 
+    @Test("Same-file nominal members shadow unqualified defaults in a reducer extension")
+    func nominalMemberShadowInExtension() throws {
+        let source = """
+        import Foundation
+        import ComposableArchitecture
+        @Reducer struct Feature { struct Date {} }
+        extension Feature {
+            struct State {
+                var custom = Date()
+                var clock = Foundation.Date()
+            }
+        }
+        """
+        let diagnostics = rule.lint(source: source)
+        #expect(diagnostics.count == 1)
+        let diagnostic = try #require(diagnostics.first)
+        #expect(diagnostic.message.contains("Foundation.Date()"))
+    }
+
+    @Test("Same-file extension members shadow defaults in the original State", arguments: [
+        "extension Parent.Feature { struct Date {} }",
+        "extension Parent.Feature.State { struct Date {} }"
+    ])
+    func extensionMemberShadowInNominal(_ declaration: String) throws {
+        let source = """
+        import Foundation
+        import ComposableArchitecture
+        struct Parent {
+            @Reducer struct Feature {
+                struct State {
+                    var custom = Date()
+                    var clock = Foundation.Date()
+                }
+            }
+        }
+        \(declaration)
+        """
+        let diagnostics = rule.lint(source: source)
+        #expect(diagnostics.count == 1)
+        let diagnostic = try #require(diagnostics.first)
+        #expect(diagnostic.message.contains("Foundation.Date()"))
+    }
+
+    @Test("The original State is recognized when its owner conforms in a separate same-file extension")
+    func reducerConformanceInExtension() throws {
+        let source = """
+        import Foundation
+        import ComposableArchitecture
+        struct Feature {
+            struct State { var createdAt = Date() }
+            enum Action { case load }
+        }
+        extension Feature: Reducer {
+            var body: some ReducerOf<Self> { Reduce { state, action in .none } }
+        }
+        """
+        let diagnostics = rule.lint(source: source)
+        #expect(diagnostics.count == 1)
+        let diagnostic = try #require(diagnostics.first)
+        #expect(diagnostic.severity == .error)
+        #expect(diagnostic.message.contains("Date()"))
+    }
+
+    @Test("Conflicting conditional declarations do not prove that a separate extension belongs to a reducer", arguments: [
+        ("@Reducer struct Feature {}", "struct Feature {}"),
+        ("struct Feature {}", "@Reducer struct Feature {}")
+    ])
+    func ambiguousConditionalOwner(_ first: String, _ second: String) {
+        let source = """
+        import Foundation
+        import ComposableArchitecture
+        #if USE_TCA
+        \(first)
+        #else
+        \(second)
+        #endif
+        extension Feature { struct State { var createdAt = Date() } }
+        """
+        #expect(rule.lint(source: source).isEmpty)
+    }
+
     @Test("Names lacking Foundation import are not assumed to be Foundation values")
     func unimportedNames() {
         let source = """
