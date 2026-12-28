@@ -88,6 +88,38 @@ enum SyntaxBindingEvidence {
             || parameterNames(in: scope).contains(name)
     }
 
+    static func namesDeclaredInScope(_ scope: Syntax, includePrivate: Bool = true) -> Set<String> {
+        var names = Set<String>()
+        for declaration in directDeclarations(in: scope) {
+            if !includePrivate, let modified = declaration.asProtocol(WithModifiersSyntax.self),
+               hasModifier(modified.modifiers, ["private", "fileprivate"]) {
+                continue
+            }
+            names.formUnion(declaredNames(declaration))
+        }
+        return names.union(parameterNames(in: scope))
+    }
+
+    /// A selective import has a known terminal symbol, but its module identity cannot be
+    /// established from source snapshots alone.
+    static func selectivelyImportedNames(_ file: SourceFileSyntax) -> Set<String> {
+        Set(directDeclarations(in: Syntax(file)).compactMap { declaration in
+            guard let item = declaration.as(ImportDeclSyntax.self), item.path.count > 1 else { return nil }
+            return item.path.last?.name.text
+        })
+    }
+
+    static func isConditionallyCompiled(
+        _ node: some SyntaxProtocol, stoppingBefore boundary: SyntaxIdentifier? = nil
+    ) -> Bool {
+        var parent = node.parent
+        while let syntax = parent, syntax.id != boundary {
+            if syntax.is(IfConfigDeclSyntax.self) { return true }
+            parent = syntax.parent
+        }
+        return false
+    }
+
     private static func directDeclarations(in syntax: Syntax) -> [DeclSyntax] {
         let declarations: [DeclSyntax]
         if let file = syntax.as(SourceFileSyntax.self) {
@@ -120,22 +152,23 @@ enum SyntaxBindingEvidence {
     }
 
     private static func declaresName(_ declaration: DeclSyntax, name: String) -> Bool {
+        declaredNames(declaration).contains(name)
+    }
+
+    private static func declaredNames(_ declaration: DeclSyntax) -> Set<String> {
         if let variable = declaration.as(VariableDeclSyntax.self) {
-            return variable.bindings.contains {
-                identifierNames(in: Syntax($0.pattern)).contains(name)
-            }
+            return Set(variable.bindings.flatMap { identifierNames(in: Syntax($0.pattern)) })
         }
-        if declaration.as(FunctionDeclSyntax.self)?.name.text == name
-            || declaration.as(MacroDeclSyntax.self)?.name.text == name
-            || declaration.as(TypeAliasDeclSyntax.self)?.name.text == name
-            || declaration.as(StructDeclSyntax.self)?.name.text == name
-            || declaration.as(EnumDeclSyntax.self)?.name.text == name
-            || declaration.as(ClassDeclSyntax.self)?.name.text == name
-            || declaration.as(ActorDeclSyntax.self)?.name.text == name
-            || declaration.as(ProtocolDeclSyntax.self)?.name.text == name {
-            return true
-        }
-        return false
+        if let name = declaration.as(FunctionDeclSyntax.self)?.name.text { return [name] }
+        if let name = declaration.as(MacroDeclSyntax.self)?.name.text { return [name] }
+        if let name = declaration.as(TypeAliasDeclSyntax.self)?.name.text { return [name] }
+        if let name = declaration.as(StructDeclSyntax.self)?.name.text { return [name] }
+        if let name = declaration.as(EnumDeclSyntax.self)?.name.text { return [name] }
+        if let name = declaration.as(ClassDeclSyntax.self)?.name.text { return [name] }
+        if let name = declaration.as(ActorDeclSyntax.self)?.name.text { return [name] }
+        if let name = declaration.as(ProtocolDeclSyntax.self)?.name.text { return [name] }
+        if let name = declaration.as(AssociatedTypeDeclSyntax.self)?.name.text { return [name] }
+        return []
     }
 
     private static func parameterNames(in syntax: Syntax) -> Set<String> {
@@ -181,6 +214,12 @@ enum SyntaxBindingEvidence {
         }
         if let whileStatement = syntax.as(WhileStmtSyntax.self) {
             return conditionNames(whileStatement.conditions)
+        }
+        if let catchClause = syntax.as(CatchClauseSyntax.self) {
+            if catchClause.catchItems.isEmpty { return ["error"] }
+            return Set(catchClause.catchItems.flatMap { item in
+                item.pattern.map { Array(identifierNames(in: Syntax($0))) } ?? []
+            })
         }
         if let switchCase = syntax.as(SwitchCaseSyntax.self),
            let label = switchCase.label.as(SwitchCaseLabelSyntax.self) {

@@ -102,9 +102,12 @@ sources when it has positive evidence in supplied production sources: one unambi
 `Self` with a closure capturing a locally constructed nested actor with stored `@Dependency`.
 Use a fresh `.live()` inside each test's `withDependencies` operation. Direct stateless
 closure-valued live values, computed properties, unproven actor captures, source ambiguity,
-and recognizable lexical shadows do not produce findings. This syntax-only analysis cannot
-resolve imported overloads, type aliases, conditional compilation choices, or module-qualified
-test references. Supply the relevant interface, implementation, and tests together.
+and recognizable lexical shadows do not produce findings. Same-named accessible globals in
+other supplied test files, related nominal member shadows, and selective imports are treated
+as ambiguous because target/module identity is not available. Conditional capture and conditional
+test references are unproven. This syntax-only analysis cannot resolve imported overloads, type
+aliases, compilation choices, or module-qualified test references. Supply the relevant interface,
+implementation, and tests together.
 
 Use `--format json` for findings and counts (`provenSingletonTypes`, `candidateReferences`,
 `unprovenReferences`). Findings are advisory by default; `--fail-on-findings` returns exit 1

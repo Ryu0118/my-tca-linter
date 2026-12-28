@@ -27,10 +27,18 @@ public enum UseCaseTestIsolationAudit {
         let sourceIndex = UseCaseSourceIndex(sources: sources)
         var report = UseCaseTestIsolationAuditReport()
         report.provenSingletonTypes = sourceIndex.provenNames.count
-        for test in tests where test.text.contains("liveValue") {
+        // Even another supplied test file with no liveValue reference can declare a
+        // same-named symbol. Include its accessible globals/member declarations in the
+        // ambiguity index rather than attributing the reference to an imported production type.
+        let relevantTests = tests.filter { $0.text.contains("UseCase") }
+        let testScopeIndex = UseCaseTestScopeIndex(tests: relevantTests, provenNames: sourceIndex.provenNames)
+        // Keep only compact symbol evidence from the first pass. Retaining every test AST
+        // would scale memory with the entire project; reparse only candidate reference files.
+        for test in relevantTests where test.text.contains("liveValue") {
             let tree = Parser.parse(source: test.text)
             let visitor = UseCaseTestReferenceVisitor(
-                path: test.path, tree: tree, provenNames: sourceIndex.provenNames
+                path: test.path, tree: tree, provenNames: sourceIndex.provenNames,
+                scopeIndex: testScopeIndex
             )
             visitor.walk(tree)
             report.candidateReferences += visitor.candidateReferences
@@ -161,12 +169,7 @@ private final class UseCaseDeclarationCollector: SyntaxVisitor {
     }
 
     private func isConditional(_ node: some SyntaxProtocol) -> Bool {
-        var current = node.parent
-        while let syntax = current {
-            if syntax.is(IfConfigDeclSyntax.self) { return true }
-            current = syntax.parent
-        }
-        return false
+        SyntaxBindingEvidence.isConditionallyCompiled(node)
     }
 
     private func isDependencyClient(_ attribute: AttributeSyntax) -> Bool {
@@ -324,6 +327,7 @@ private final class ActorCaptureVisitor: SyntaxVisitor {
         // A member's spelling is not a capture; its base is visited separately.
         if node.baseName.text == name,
            node.parent?.as(MemberAccessExprSyntax.self)?.declName.id != node.id,
+           !SyntaxBindingEvidence.isConditionallyCompiled(node, stoppingBefore: boundary),
            !SyntaxBindingEvidence.isShadowed(name, at: node, stoppingBefore: boundary) {
             found = true
         }
@@ -331,18 +335,97 @@ private final class ActorCaptureVisitor: SyntaxVisitor {
     }
 }
 
+/// We lack the compiler's per-target symbol graph. Accessible same-named test globals and
+/// related nominal members in the supplied test snapshots therefore withhold proof rather than
+/// risk attributing a reference to the wrong module or type. Private globals remain file-local.
+private struct UseCaseTestScopeIndex {
+    let globalNames: Set<String>
+    let relatedMembers: [String: Set<String>]
+
+    init(tests: [DependencyAuditSource], provenNames: Set<String>) {
+        var globals = Set<String>()
+        let collector = UseCaseTestMemberCollector(provenNames: provenNames)
+        for test in tests {
+            let tree = Parser.parse(source: test.text)
+            globals.formUnion(SyntaxBindingEvidence.namesDeclaredInScope(Syntax(tree), includePrivate: false)
+                .intersection(provenNames))
+            collector.walk(tree)
+        }
+        globalNames = globals
+        relatedMembers = collector.relatedMembers
+    }
+
+    func hasShadow(_ name: String, at node: some SyntaxProtocol) -> Bool {
+        if globalNames.contains(name) { return true }
+        var parent = node.parent
+        while let syntax = parent {
+            if syntax.asProtocol(DeclGroupSyntax.self) != nil,
+               let qualified = ReducerSyntaxContext.qualifiedName(of: syntax),
+               relatedMembers[qualified]?.contains(name) == true { return true }
+            parent = syntax.parent
+        }
+        return false
+    }
+}
+
+private final class UseCaseTestMemberCollector: SyntaxVisitor {
+    let provenNames: Set<String>
+    var relatedMembers: [String: Set<String>] = [:]
+
+    init(provenNames: Set<String>) {
+        self.provenNames = provenNames
+        super.init(viewMode: .sourceAccurate)
+    }
+
+    override func visit(_ node: StructDeclSyntax) -> SyntaxVisitorContinueKind {
+        collect(node)
+        return .visitChildren
+    }
+    override func visit(_ node: ClassDeclSyntax) -> SyntaxVisitorContinueKind {
+        collect(node)
+        return .visitChildren
+    }
+    override func visit(_ node: EnumDeclSyntax) -> SyntaxVisitorContinueKind {
+        collect(node)
+        return .visitChildren
+    }
+    override func visit(_ node: ActorDeclSyntax) -> SyntaxVisitorContinueKind {
+        collect(node)
+        return .visitChildren
+    }
+    override func visit(_ node: ProtocolDeclSyntax) -> SyntaxVisitorContinueKind {
+        collect(node)
+        return .visitChildren
+    }
+    override func visit(_ node: ExtensionDeclSyntax) -> SyntaxVisitorContinueKind {
+        collect(node)
+        return .visitChildren
+    }
+
+    private func collect(_ node: some DeclGroupSyntax) {
+        let syntax = Syntax(node)
+        guard let name = ReducerSyntaxContext.qualifiedName(of: syntax) else { return }
+        let members = SyntaxBindingEvidence.namesDeclaredInScope(syntax).intersection(provenNames)
+        if !members.isEmpty { relatedMembers[name, default: []].formUnion(members) }
+    }
+}
+
 private final class UseCaseTestReferenceVisitor: SyntaxVisitor {
     let path: String
     let converter: SourceLocationConverter
     let provenNames: Set<String>
+    let scopeIndex: UseCaseTestScopeIndex
+    let selectiveImports: Set<String>
     var findings: [UseCaseTestIsolationFinding] = []
     var candidateReferences = 0
     var unprovenReferences = 0
 
-    init(path: String, tree: SourceFileSyntax, provenNames: Set<String>) {
+    init(path: String, tree: SourceFileSyntax, provenNames: Set<String>, scopeIndex: UseCaseTestScopeIndex) {
         self.path = path
         self.converter = SourceLocationConverter(fileName: path, tree: tree)
         self.provenNames = provenNames
+        self.scopeIndex = scopeIndex
+        selectiveImports = SyntaxBindingEvidence.selectivelyImportedNames(tree)
         super.init(viewMode: .sourceAccurate)
     }
 
@@ -353,7 +436,11 @@ private final class UseCaseTestReferenceVisitor: SyntaxVisitor {
         else { return .visitChildren }
         let name = type.baseName.text
         candidateReferences += 1
-        guard provenNames.contains(name), !SyntaxBindingEvidence.isShadowed(name, at: node) else {
+        guard provenNames.contains(name),
+              !selectiveImports.contains(name),
+              !SyntaxBindingEvidence.isConditionallyCompiled(node),
+              !scopeIndex.hasShadow(name, at: node),
+              !SyntaxBindingEvidence.isShadowed(name, at: node) else {
             unprovenReferences += 1
             return .visitChildren
         }

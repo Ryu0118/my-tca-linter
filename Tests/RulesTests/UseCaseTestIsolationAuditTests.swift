@@ -359,4 +359,163 @@ struct UseCaseTestIsolationAuditTests {
         #expect(report.findings.isEmpty)
     }
 
+
+    @Test("A test-module global declaration in a separate file shadows the imported source use case")
+    func excludesCrossFileTestGlobalShadow() {
+        let report = UseCaseTestIsolationAudit.inspect(
+            sources: [
+                .init(path: "Client.swift", text: Self.client),
+                .init(path: "Live.swift", text: Self.liveExtension),
+            ],
+            tests: [
+                .init(path: "Tests/Fixtures.swift", text: "enum FetchUseCase { static let liveValue = 1 }"),
+                .init(path: "Tests/Consumer.swift", text: "let subject = FetchUseCase.liveValue"),
+            ]
+        )
+        #expect(report.provenSingletonTypes == 1)
+        #expect(report.candidateReferences == 1)
+        #expect(report.unprovenReferences == 1)
+        #expect(report.findings.isEmpty)
+    }
+
+    @Test("A private test declaration shadows only its own file")
+    func privateCrossFileShadowDoesNotSuppressLegitimateReference() throws {
+        let report = UseCaseTestIsolationAudit.inspect(
+            sources: [
+                .init(path: "Client.swift", text: Self.client),
+                .init(path: "Live.swift", text: Self.liveExtension),
+            ],
+            tests: [
+                .init(path: "Tests/Fixtures.swift", text: """
+                private enum FetchUseCase { static let liveValue = 1 }
+                func local() { _ = FetchUseCase.liveValue }
+                """),
+                .init(path: "Tests/Consumer.swift", text: "let subject = FetchUseCase.liveValue"),
+            ]
+        )
+        #expect(report.provenSingletonTypes == 1)
+        #expect(report.findings.count == 1)
+        let finding = try #require(report.findings.first)
+        #expect(finding.path == "Tests/Consumer.swift")
+    }
+
+    @Test("A member declared on the nominal type shadows inside its extension, not other types")
+    func nominalMemberShadowInExtension() throws {
+        let report = audit("""
+        struct FakeClient { let liveValue = 1 }
+        struct Holder { let FetchUseCase = FakeClient() }
+        extension Holder {
+            func shadowed() -> Int { FetchUseCase.liveValue }
+        }
+        struct Another {
+            func legitimate() -> FetchUseCase { FetchUseCase.liveValue }
+        }
+        """)
+        #expect(report.provenSingletonTypes == 1)
+        #expect(report.candidateReferences == 2)
+        #expect(report.findings.count == 1)
+        let finding = try #require(report.findings.first)
+        #expect(finding.line == 7)
+    }
+
+    @Test("A catch-bound name shadows in the catch body but not in an unrelated function")
+    func catchShadowIsLexicallyLimited() throws {
+        let report = audit("""
+        struct FakeClient: Error { let liveValue = 1 }
+        func helper() throws -> Int {
+            do { throw FakeClient() }
+            catch let FetchUseCase as FakeClient { return FetchUseCase.liveValue }
+        }
+        func legitimate() -> FetchUseCase { FetchUseCase.liveValue }
+        """)
+        #expect(report.provenSingletonTypes == 1)
+        #expect(report.candidateReferences == 2)
+        #expect(report.findings.count == 1)
+        let finding = try #require(report.findings.first)
+        #expect(finding.line == 6)
+    }
+
+    @Test("A returned closure that only uses a catch-bound actor cannot prove capture of the persistent actor")
+    func rejectsCatchShadowedActor() {
+        let implementation = Self.liveExtension.replacingOccurrences(
+            of: "return Self(fetch: { await actor.fetch() })",
+            with: """
+            return Self(fetch: {
+                do { throw FakeActor() }
+                catch let actor as FakeActor { return await actor.fetch() }
+                catch { return 0 }
+            })
+            """
+        ) + """
+
+        struct FakeActor: Error {
+            func fetch() async -> Int { 1 }
+        }
+        """
+        let report = audit("let subject = FetchUseCase.liveValue", implementation: implementation)
+        #expect(report.provenSingletonTypes == 0)
+        #expect(report.candidateReferences == 1)
+        #expect(report.unprovenReferences == 1)
+        #expect(report.findings.isEmpty)
+    }
+
+    @Test("A closure with conditional compilation that may omit capture cannot establish a singleton proof")
+    func rejectsConditionalClosureCapture() {
+        let implementation = Self.liveExtension.replacingOccurrences(
+            of: "return Self(fetch: { await actor.fetch() })",
+            with: """
+            return Self(fetch: {
+                #if CAPTURE_ACTOR
+                return await actor.fetch()
+                #else
+                return 0
+                #endif
+            })
+            """
+        )
+        let report = audit("let subject = FetchUseCase.liveValue", implementation: implementation)
+        #expect(report.provenSingletonTypes == 0)
+        #expect(report.candidateReferences == 1)
+        #expect(report.unprovenReferences == 1)
+        #expect(report.findings.isEmpty)
+    }
+
+
+    @Test("Conditional test references remain candidates but cannot establish a finding for an unknown compilation branch")
+    func conditionalTestReferenceIsUnproven() {
+        let report = audit("""
+        #if FLAG
+        let subject = FetchUseCase.liveValue
+        #endif
+        let unconditional = FetchUseCase.liveValue
+        """)
+        #expect(report.provenSingletonTypes == 1)
+        #expect(report.candidateReferences == 2)
+        #expect(report.unprovenReferences == 1)
+        #expect(report.findings.count == 1)
+        #expect(report.findings.first?.line == 4)
+    }
+
+    @Test("An explicit selective import of another module's same-named type prevents attribution")
+    func selectiveOtherModuleImportIsUnproven() {
+        let report = audit("""
+        import struct OtherModule.FetchUseCase
+        let subject = FetchUseCase.liveValue
+        """)
+        #expect(report.provenSingletonTypes == 1)
+        #expect(report.candidateReferences == 1)
+        #expect(report.unprovenReferences == 1)
+        #expect(report.findings.isEmpty)
+
+        let unrelatedImport = audit("""
+        import struct OtherModule.OtherClient
+        let subject = FetchUseCase.liveValue
+        """)
+        #expect(unrelatedImport.provenSingletonTypes == 1)
+        #expect(unrelatedImport.candidateReferences == 1)
+        #expect(unrelatedImport.unprovenReferences == 0)
+        #expect(unrelatedImport.findings.count == 1)
+
+    }
+
 }
