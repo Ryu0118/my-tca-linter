@@ -8,6 +8,7 @@ on:
       - 'Tests/**'
       - 'Package.swift'
       - 'Package.resolved'
+      - 'scripts/test-dependency-audit*.py'
       - '.github/workflows/test.yml'
   pull_request:
     branches: [main]
@@ -16,6 +17,7 @@ on:
       - 'Tests/**'
       - 'Package.swift'
       - 'Package.resolved'
+      - 'scripts/test-dependency-audit*.py'
       - '.github/workflows/test.yml'
 
 env:
@@ -38,7 +40,7 @@ jobs:
             runner: macos-latest
             xcode-version: '26.2'
           - name: Linux x86_64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
             arch: x86_64
           - name: Linux arm64
             runner: ubuntu-24.04-arm
@@ -88,3 +90,15 @@ jobs:
           else
             swift test
           fi
+
+      - name: Run dependency audit CLI and mutation regressions
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            xcrun swift build --product my-tca-linter
+            BINARY="$(xcrun swift build --show-bin-path)/my-tca-linter"
+          else
+            swift build --product my-tca-linter
+            BINARY="$(swift build --show-bin-path)/my-tca-linter"
+          fi
+          python3 scripts/test-dependency-audit-cli.py "$BINARY"
+          python3 scripts/test-dependency-audit-mutation.py "$BINARY"
