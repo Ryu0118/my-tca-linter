@@ -13,6 +13,7 @@ let package = Package(
         .target(name: "Rules", dependencies: [
             .product(name: "SwiftASTLint", package: "swift-ast-lint"),
             .product(name: "SwiftSyntax", package: "swift-syntax"),
+            .product(name: "SwiftParser", package: "swift-syntax"),
         ]),
         .executableTarget(
             name: "my-tca-linter",

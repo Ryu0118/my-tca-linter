@@ -30,6 +30,43 @@ cd my-tca-linter
 swift build -c release
 ```
 
+## Dependency audit (opt-in)
+
+Changes to reducer dependency calls can expose missing test doubles, even when the existing
+client was partially overridden. Run the dedicated advisory audit against the old and new
+revision of an individual reducer source file. Pass the relevant test files if available:
+
+```bash
+git show origin/main:Sources/PortalFeature/PortalFeature.swift > /tmp/PortalFeature.before.swift
+my-tca-linter dependency-audit \
+  --before /tmp/PortalFeature.before.swift \
+  --after Sources/PortalFeature/PortalFeature.swift \
+  --test Tests/PortalFeatureTests/PortalFeatureTests.swift
+```
+
+Repeat `--test` as needed. Use an empty baseline file for a newly added source file.
+The command exits 0 when the audit succeeds, even if it emits warnings; invalid arguments,
+unreadable files, or invalid Swift syntax fail with exit 2. It never changes the source or applies
+autofixes. Warnings include the exact dependency endpoint and source location.
+
+- Identifies direct calls using explicitly declared `@Dependency(\.client)` or
+  `@Dependency(Client.self)` aliases on top-level reducers and their same-file extensions.
+  Compares endpoint identities and resolvable action paths, not line numbers.
+- When a straight-line action path and an explicit local `TestStore` can both be resolved,
+  compares endpoint assignments in its `withDependencies` closure and subsequent
+  `store.dependencies` assignments before the first matching send. An override for
+  `fetchConnections` does not cover `fetchUsage`.
+- Does not claim that an entire client or an unknown factory supplies all endpoints. When the
+  fixture uses unresolved setup or conditional execution, it emits only the source advisory.
+  Key-path and type-based dependency identities are intentionally not assumed to be equivalent.
+- Cannot prove what will run in conditional branches, child reducers, dynamic dependency
+  scopes, helper calls, later effects or tests in other modules. Select and execute the affected
+  tests (including parent reducers); keep unimplemented test endpoints strict.
+
+The audit is explicit rather than a normal per-file lint rule: its result depends on multiple
+source snapshots. Running it outside of the per-file cache prevents stale warnings after fixture
+or baseline changes. Ordinary lint invocations and their YAML configuration are unchanged.
+
 ## Rules
 
 | Rule ID | Severity | Description |
