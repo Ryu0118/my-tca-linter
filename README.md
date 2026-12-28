@@ -30,42 +30,49 @@ cd my-tca-linter
 swift build -c release
 ```
 
-## Dependency audit (opt-in)
+## Dependency injection audit (opt-in)
 
-Changes to reducer dependency calls can expose missing test doubles, even when the existing
-client was partially overridden. Run the dedicated advisory audit against the old and new
-revision of an individual reducer source file. Pass the relevant test files if available:
+Check whether each test case explicitly injects the dependency endpoints that its reducer actions
+access. Analyze the **current** production and test sources together; no Git baseline is needed.
 
 ```bash
-git show origin/main:Sources/PortalFeature/PortalFeature.swift > /tmp/PortalFeature.before.swift
 my-tca-linter dependency-audit \
-  --before /tmp/PortalFeature.before.swift \
-  --after Sources/PortalFeature/PortalFeature.swift \
-  --test Tests/PortalFeatureTests/PortalFeatureTests.swift
+  --source Sources/PortalFeature \
+  --test Tests/PortalFeatureTests
 ```
 
-Repeat `--test` as needed. Use an empty baseline file for a newly added source file.
-The command exits 0 when the audit succeeds, even if it emits warnings; invalid arguments,
-unreadable files, or invalid Swift syntax fail with exit 2. It never changes the source or applies
-autofixes. Warnings include the exact dependency endpoint and source location.
+Both flags are repeatable and accept a Swift file or directory. Directory inputs recursively include
+Swift files, skipping hidden files and symbolic links. Supply the relevant production and test
+modules together, including parent reducer tests when applicable.
 
-- Identifies direct calls using explicitly declared `@Dependency(\.client)` or
-  `@Dependency(Client.self)` aliases on top-level reducers and their same-file extensions.
-  Compares endpoint identities and resolvable action paths, not line numbers.
-- When a straight-line action path and an explicit local `TestStore` can both be resolved,
-  compares endpoint assignments in its `withDependencies` closure and subsequent
-  `store.dependencies` assignments before the first matching send. An override for
-  `fetchConnections` does not cover `fetchUsage`.
-- Does not claim that an entire client or an unknown factory supplies all endpoints. When the
-  fixture uses unresolved setup or conditional execution, it emits only the source advisory.
-  Key-path and type-based dependency identities are intentionally not assumed to be equivalent.
-- Cannot prove what will run in conditional branches, child reducers, dynamic dependency
-  scopes, helper calls, later effects or tests in other modules. Select and execute the affected
-  tests (including parent reducers); keep unimplemented test endpoints strict.
+For each recognizable TestStore action, the audit reports a warning at the test's send or receive
+location when it finds a direct dependency access without a matching explicit override. The warning
+includes the test function, action and endpoint. Existing accesses are checked, not just newly changed
+ones. The summary distinguishes checked endpoint/action pairs, explicitly injected pairs, missing
+overrides, and inconclusive evidence. Advisory findings do not change the exit code (0); invalid
+arguments, unreadable inputs, or invalid Swift syntax return 2.
 
-The audit is explicit rather than a normal per-file lint rule: its result depends on multiple
-source snapshots. Running it outside of the per-file cache prevents stale warnings after fixture
-or baseline changes. Ordinary lint invocations and their YAML configuration are unchanged.
+- Recognizes key-path and type-based `@Dependency` bindings, direct endpoint calls, direct callable
+  values such as `uuid()`, and scalar/property access such as `date.now`. Matches only the action
+  being exercised, not every declared dependency in a reducer.
+- Resolves unambiguous reducer extensions and simple helper call paths in the supplied sources.
+  Conditional, indirect, or otherwise unsupported execution paths are inconclusive rather than
+  definite missing injections.
+- Recognizes local TestStore constructors, simple same-file fixture factories, explicit
+  `withDependencies` scopes and assignments to `store.dependencies` before a directly observed
+  send or receive. Each test/store has its own override evidence; overriding one endpoint does not
+  cover a different endpoint. A whole-client factory, unrecognized setup, or dependency trait can
+  leave the effective endpoint unknown.
+- Cannot type-check dynamic dependency resolution, defaults, overloads, protocol dispatch, arbitrary
+  test helper chains, child reducer effects, payload-dependent flow or asynchronous execution order.
+  Some member calls are convenience methods backed by a differently named injectable endpoint.
+  A warning is a candidate for review, not proof that a runtime test must fail. An inconclusive or
+  empty result is not proof that all dependencies are injected. Continue to run affected tests with
+  strict unimplemented test values.
+
+This command is explicit rather than a normal per-file lint rule because the result depends on
+multiple source and test files. It avoids the per-file cache so changing a fixture or reducer cannot
+reuse stale cross-file evidence. Ordinary lint invocations and their YAML configuration are unchanged.
 
 ## Rules
 
