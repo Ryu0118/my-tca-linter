@@ -4,7 +4,7 @@ import SwiftASTLint
 import SwiftASTLintTestSupport
 import Testing
 
-@Suite("Requires explicit Reduce types only when inferred TCA composition is expensive")
+@Suite("tca-explicit-reduce-types-in-composition: requires explicit types only for expensive inferred TCA Reduce compositions")
 struct TCAExplicitReduceTypesInCompositionRuleTests {
     private let rule: any RuleProtocol
 
@@ -34,6 +34,31 @@ struct TCAExplicitReduceTypesInCompositionRuleTests {
             #expect(!diagnostic.isFixable)
             #expect(diagnostic.fixIts.isEmpty)
         }
+    }
+
+    @Test("Empty source has no violations")
+    func emptyFile() {
+        #expect(rule.lint(source: "").isEmpty)
+    }
+
+    @Test("Single-line files obey the same direct-chain boundary", arguments: [5, 6])
+    func singleLine(_ count: Int) {
+        let source = reducer(composition(modifiers: count, arms: 1))
+            .replacingOccurrences(of: "\n", with: " ")
+        #expect(rule.lint(source: source).count == (count == 6 ? 1 : 0))
+    }
+
+    @Test("The diagnostic describes the actual modifier and action-arm counts and a safe remedy")
+    func diagnosticContext() throws {
+        let source = reducer(composition(modifiers: 6, arms: 40))
+        let diagnostics = rule.lint(source: source)
+        let diagnostic = try #require(diagnostics.first)
+        #expect(diagnostics.count == 1)
+        #expect(diagnostic.message.contains("6 chained .ifLet"))
+        #expect(diagnostic.message.contains("40 action switch arms"))
+        #expect(diagnostic.message.contains("Reduce<State, Action>"))
+        #expect(diagnostic.message.contains("typed helper"))
+        #expect(diagnostic.message.contains("preserve modifier order"))
     }
 
     @Test("The rule does not offer automatic source changes")
