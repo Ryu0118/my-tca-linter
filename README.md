@@ -415,6 +415,14 @@ rules:
 > [!NOTE]
 > Prior to `0.5.0` the default config file was `.swift-ast-lint.yml`, shared with other `swift-ast-lint`-based linters (e.g. [my-swift-linter](https://github.com/Ryu0118/my-swift-linter)). If you have an existing `.swift-ast-lint.yml` written for `my-tca-linter`, rename it to `.my-tca-linter.yml`, or keep the old name and pass it explicitly with `--config .swift-ast-lint.yml`.
 
+## Developing lint rules
+
+Before adding or changing a rule, read and follow the SwiftASTLint dependency's
+[rule-creator skill](https://github.com/Ryu0118/swift-ast-lint/tree/main/skills/rule-creator)
+from the resolved package revision (`.build/checkouts/swift-ast-lint/skills/rule-creator/SKILL.md`).
+It covers rule enumeration, test-first red/green development, false-positive and boundary
+coverage, diagnostic messages, and verification of effective YAML configuration.
+
 ## Requirements
 
 - Swift 6.2+
