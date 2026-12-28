@@ -49,8 +49,12 @@ For each recognizable TestStore action, the audit reports a warning at the test'
 location when it finds a direct dependency access without a matching explicit override. The warning
 includes the test function, action and endpoint. Existing accesses are checked, not just newly changed
 ones. The summary distinguishes checked endpoint/action pairs, explicitly injected pairs, missing
-overrides, and inconclusive evidence. Advisory findings do not change the exit code (0); invalid
-arguments, unreadable inputs, or invalid Swift syntax return 2.
+overrides, and inconclusive evidence. It also counts recognized test functions scanned, with and
+without identifiable TestStore actions. Tests without action evidence are not failures.
+Use `--format json` for structured findings and counts with
+stable JSON keys. Findings are advisory by default (exit 0). To gate the audit on missing explicit
+overrides, pass `--fail-on-missing`: a missing override exits 1, while unknown findings alone never
+fail. Invalid arguments, unreadable inputs, or invalid Swift syntax return 2.
 
 - Recognizes key-path and type-based `@Dependency` bindings, direct endpoint calls, direct callable
   values such as `uuid()`, and scalar/property access such as `date.now`. Matches only the action

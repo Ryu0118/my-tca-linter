@@ -5,9 +5,10 @@ import SwiftSyntax
 /// Explicit opt-in command because cross-file results cannot use the per-file lint cache.
 public enum DependencyAuditCommand {
     public static let usage = """
-    Usage: my-tca-linter dependency-audit --source PATH [--source PATH ...] --test PATH [--test PATH ...]
+    Usage: my-tca-linter dependency-audit --source PATH [--source PATH ...] --test PATH [--test PATH ...] [--format text|json] [--fail-on-missing]
     Inspect current @Dependency access paths and explicitly injected values per TestStore test action.
-    PATH may be a Swift source file or a directory of Swift files. Findings are advisory.
+    PATH may be a Swift source file or a directory of Swift files. Findings are advisory by default.
+    --fail-on-missing returns exit 1 for missing overrides; unknown findings do not fail.
     No source or dependency values are modified.
     """
 
@@ -19,23 +20,38 @@ public enum DependencyAuditCommand {
         do {
             var sources: [String] = []
             var tests: [String] = []
+            var format: String?
+            var failOnMissing = false
             var args = ArraySlice(arguments)
             while let flag = args.popFirst() {
+                if flag == "--fail-on-missing" {
+                    guard !failOnMissing else { throw InputError.invalidArguments }
+                    failOnMissing = true
+                    continue
+                }
                 guard let path = args.popFirst(), !path.isEmpty, !path.hasPrefix("--") else { throw InputError.invalidArguments }
                 switch flag {
                 case "--source": if !sources.contains(path) { sources.append(path) }
                 case "--test": if !tests.contains(path) { tests.append(path) }
+                case "--format" where format == nil && ["text", "json"].contains(path): format = path
                 default: throw InputError.invalidArguments
                 }
             }
             guard !sources.isEmpty, !tests.isEmpty else { throw InputError.invalidArguments }
             let report = try DependencyAudit.inspect(sources: readFiles(sources), tests: readFiles(tests))
-            for finding in report.findings {
-                let severity = finding.kind == .missingOverride ? "warning" : "note"
-                print("\(finding.path):\(finding.line):1: \(severity): [tca-dependency-audit] \(finding.message)")
+            if format == "json" {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
+                print(String(decoding: try encoder.encode(report), as: UTF8.self))
+            } else {
+                for finding in report.findings {
+                    let severity = finding.kind == .missingOverride ? "warning" : "note"
+                    print("\(finding.path):\(finding.line):1: \(severity): [tca-dependency-audit] \(finding.message)")
+                }
+                print("Dependency audit: checked \(report.checked), explicitly injected \(report.overridden), missing \(report.missing), unknown \(report.unknown).")
+                print("Test functions: scanned \(report.testFunctions), with identifiable actions \(report.withActionEvidence), without identifiable actions \(report.withoutActionEvidence).")
             }
-            print("Dependency audit: checked \(report.checked), explicitly injected \(report.overridden), missing \(report.missing), unknown \(report.unknown).")
-            return 0
+            return failOnMissing && report.missing > 0 ? 1 : 0
         } catch {
             FileHandle.standardError.write(Data("dependency-audit: \(error.localizedDescription)\n\(usage)\n".utf8))
             return 2

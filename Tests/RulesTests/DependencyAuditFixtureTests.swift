@@ -122,4 +122,22 @@ struct DependencyAuditCurrentTests {
         #expect(missing(report).isEmpty)
         #expect(report.missing == 0)
     }
+
+    @Test("A straight-line helper contributes only to the action calling it")
+    func helperResolution() {
+        let current = source.replacingOccurrences(of: "_ = await client.second()", with: "await loadExtra()") +
+            "\nextension Feature { func loadExtra() async { _ = await client.second() } }"
+        let result = audit("""
+        @Test func invokesHelper() async { \(store(first)) }
+        @Test func unrelated() async { \(store(first, action: ".unrelated")) }
+        """, source: current)
+        let messages = missing(result).map(\.message)
+        #expect(messages.count == 1)
+        #expect(messages.first?.contains("remote.second") == true)
+        let uncertain = current.replacingOccurrences(of: "func loadExtra() async { _ = await client.second() }",
+                                                     with: "func loadExtra() async { if Bool.random() { _ = await client.second() } }")
+        let guarded = audit("@Test func helperCondition() async { \(store(first)) }", source: uncertain)
+        #expect(missing(guarded).isEmpty)
+        #expect(guarded.unknown > 0)
+    }
 }

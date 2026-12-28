@@ -14,16 +14,19 @@ public struct DependencyAuditSource: Sendable {
 }
 
 /// Advisory evidence, not a proof about dynamic dependency resolution.
-public struct DependencyAuditFinding: Sendable, Equatable {
-    public enum Kind: Sendable, Equatable { case missingOverride, unknown }
+public struct DependencyAuditFinding: Sendable, Equatable, Codable {
+    public enum Kind: String, Sendable, Equatable, Codable { case missingOverride, unknown }
     public let kind: Kind
     public let path: String
     public let line: Int
     public let message: String
 }
 
-public struct DependencyAuditReport: Sendable {
+public struct DependencyAuditReport: Sendable, Codable {
     public fileprivate(set) var findings: [DependencyAuditFinding] = []
+    public fileprivate(set) var testFunctions = 0
+    public fileprivate(set) var withActionEvidence = 0
+    public fileprivate(set) var withoutActionEvidence = 0
     public fileprivate(set) var checked = 0
     public fileprivate(set) var overridden = 0
     public fileprivate(set) var missing = 0
@@ -42,6 +45,9 @@ public enum DependencyAudit {
         let calls = Dictionary(grouping: index.calls, by: { $0.key.reducer })
         var report = DependencyAuditReport()
         for index in tests.map(TestIndex.init) {
+            report.testFunctions += index.testFunctions
+            report.withActionEvidence += index.withActionEvidence
+            report.withoutActionEvidence += index.testFunctions - index.withActionEvidence
             for use in index.uses {
                 let context = "\(use.testName): \(use.action ?? "unresolved action")"
                 func finding(_ kind: DependencyAuditFinding.Kind, _ message: String) -> DependencyAuditFinding {
@@ -227,6 +233,20 @@ private func actionName(_ expr: ExprSyntax) -> String? {
 private func patternAction(_ pattern: PatternSyntax) -> String? {
     if let binding = pattern.as(ValueBindingPatternSyntax.self) { return patternAction(binding.pattern) }
     return pattern.as(ExpressionPatternSyntax.self).flatMap { actionName($0.expression) }
+}
+
+private func exactActionPattern(_ pattern: PatternSyntax) -> Bool {
+    guard let expression = pattern.as(ExpressionPatternSyntax.self)?.expression else { return false }
+    func exact(_ value: ExprSyntax) -> Bool {
+        if let member = value.as(MemberAccessExprSyntax.self) { return member.base == nil }
+        if let call = value.as(FunctionCallExprSyntax.self), call.arguments.count == 1,
+           call.arguments.first?.label == nil, call.trailingClosure == nil,
+           let first = call.arguments.first {
+            return exact(call.calledExpression) && exact(first.expression)
+        }
+        return false
+    }
+    return exact(expression)
 }
 
 private func unwrap(_ expr: ExprSyntax) -> ExprSyntax {
@@ -521,7 +541,7 @@ private final class DependencyCallVisitor: SyntaxVisitor {
                 guard let label = switchCase.label.as(SwitchCaseLabelSyntax.self),
                       label.caseItems.count == 1,
                       let item = label.caseItems.first,
-                      item.whereClause == nil,
+                      item.whereClause == nil, exactActionPattern(item.pattern),
                       let action = patternAction(item.pattern)
                 else { return nil }
                 guard !list.contains(where: { item in
@@ -681,7 +701,7 @@ private struct FactoryKey: Hashable {
 }
 
 private final class FactoryCollector: SyntaxVisitor {
-    var factories: [FactoryKey: [Fixture]] = [:]
+    var factories: [FactoryKey: [Fixture?]] = [:]
 
     init() { super.init(viewMode: .sourceAccurate) }
 
@@ -722,10 +742,8 @@ private final class FactoryCollector: SyntaxVisitor {
             // Other statements can escape a locally constructed store or configure it indirectly.
             for key in Array(values.keys) { values[key]?.unknown = true }
         }
-        if let result {
-            let key = FactoryKey(owner: lexicalOwner(Syntax(node)), name: node.name.text)
-            factories[key, default: []].append(result)
-        }
+        let key = FactoryKey(owner: lexicalOwner(Syntax(node)), name: node.name.text)
+        factories[key, default: []].append(result)
         return .skipChildren
     }
 }
@@ -733,6 +751,8 @@ private final class FactoryCollector: SyntaxVisitor {
 private struct TestIndex {
     let path: String
     let uses: [TestUse]
+    let testFunctions: Int
+    let withActionEvidence: Int
 
     init(_ source: DependencyAuditSource) {
         path = source.path
@@ -745,15 +765,19 @@ private struct TestIndex {
         )
         visitor.walk(file)
         uses = visitor.uses
+        testFunctions = visitor.testFunctions
+        withActionEvidence = visitor.withActionEvidence
     }
 }
 
 private final class TestVisitor: SyntaxVisitor {
     let converter: SourceLocationConverter
-    let factories: [FactoryKey: [Fixture]]
+    let factories: [FactoryKey: [Fixture?]]
     var uses: [TestUse] = []
+    var testFunctions = 0
+    var withActionEvidence = 0
 
-    init(converter: SourceLocationConverter, factories: [FactoryKey: [Fixture]]) {
+    init(converter: SourceLocationConverter, factories: [FactoryKey: [Fixture?]]) {
         self.converter = converter
         self.factories = factories
         super.init(viewMode: .sourceAccurate)
@@ -762,10 +786,15 @@ private final class TestVisitor: SyntaxVisitor {
     override func visit(_ node: FunctionDeclSyntax) -> SyntaxVisitorContinueKind {
         guard attribute(node.attributes, named: "Test") != nil || node.name.text.hasPrefix("test"),
               let body = node.body else { return .skipChildren }
+        testFunctions += 1
+        let start = uses.count
         var inherited = Fixture()
         inherited.unknown = hasInheritedSetup(in: Syntax(node))
         var stores: [String: Fixture] = [:]
         scan(body.statements, testName: node.name.text, owner: lexicalOwner(Syntax(node)), inherited: inherited, stores: &stores)
+        if uses[start...].contains(where: { $0.reducer != nil && $0.action != nil }) {
+            withActionEvidence += 1
+        }
         return .skipChildren
     }
 
@@ -859,7 +888,8 @@ private final class TestVisitor: SyntaxVisitor {
                 stores[key]?.unknown = true
             }
             // Unsupported nested send/receive paths must not silently appear covered.
-            if tokens.contains("send") || tokens.contains("receive") {
+            if (tokens.contains("send") || tokens.contains("receive")) &&
+                tokens.contains(where: { $0.lowercased().hasSuffix("store") || stores[$0] != nil }) {
                 uses.append(TestUse(testName: testName, reducer: nil, action: nil, operation: "action",
                     line: converter.location(for: item.positionAfterSkippingLeadingTrivia).line,
                     fixture: Fixture(unknown: true)))
@@ -887,7 +917,7 @@ private final class TestVisitor: SyntaxVisitor {
             ["self", "Self"].contains(name($0.base) ?? "") ? $0.name : nil
         }
         guard let method, let choices = factories[FactoryKey(owner: owner, name: method)], choices.count == 1 else { return nil }
-        var fixture = choices[0]
+        guard var fixture = choices[0] else { return nil }
         // Call-site mutator closures can install dependencies not visible to the factory scan.
         if call.trailingClosure != nil || call.arguments.contains(where: { $0.expression.is(ClosureExprSyntax.self) }) {
             fixture.unknown = true
