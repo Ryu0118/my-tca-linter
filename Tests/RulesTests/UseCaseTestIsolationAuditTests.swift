@@ -1,0 +1,285 @@
+import Foundation
+import Rules
+import Testing
+
+@Suite("usecase-test-isolation-audit: detects test references to proven dependency-capturing singleton actors")
+struct UseCaseTestIsolationAuditTests {
+    private static let client = """
+    import Dependencies
+    import DependenciesMacros
+
+    @DependencyClient
+    struct FetchUseCase {
+        var fetch: @Sendable () async -> Int
+    }
+    """
+
+    private static let liveExtension = #"""
+    import Dependencies
+
+    extension FetchUseCase: DependencyKey {
+        static let liveValue: Self = .live()
+
+        static func live() -> Self {
+            let actor = LiveActor()
+            return Self(fetch: { await actor.fetch() })
+        }
+
+        private actor LiveActor {
+            @Dependency(\.remote) var remote
+
+            func fetch() async -> Int {
+                await remote.fetch()
+            }
+        }
+    }
+    """#
+
+    private func audit(
+        _ tests: String,
+        client: String = Self.client,
+        implementation: String = Self.liveExtension
+    ) -> UseCaseTestIsolationAuditReport {
+        UseCaseTestIsolationAudit.inspect(
+            sources: [
+                .init(path: "Sources/FetchUseCase.swift", text: client),
+                .init(path: "Sources/FetchUseCase+Live.swift", text: implementation),
+            ],
+            tests: [.init(path: "Tests/FetchUseCaseTests.swift", text: tests)]
+        )
+    }
+
+    @Test("A client and its live factory in separate source files prove a singleton dependency-capturing actor")
+    func findsCrossFileSingletonInTestHelper() throws {
+        let report = audit("""
+        import Testing
+        func makeSubject() -> FetchUseCase {
+            FetchUseCase.liveValue
+        }
+        @Test func someTest() {}
+        """)
+        #expect(report.provenSingletonTypes == 1)
+        #expect(report.candidateReferences == 1)
+        #expect(report.unprovenReferences == 0)
+        #expect(report.findings.count == 1)
+        let finding = try #require(report.findings.first)
+        #expect(finding.typeName == "FetchUseCase")
+        #expect(finding.path == "Tests/FetchUseCaseTests.swift")
+        #expect(finding.line == 3)
+        #expect(finding.column > 0)
+        #expect(finding.message.contains("FetchUseCase"))
+        #expect(finding.message.contains("liveValue"))
+    }
+
+    @Test("The same source proof also works when the declaration and the conformance share a file")
+    func provesSingleFileSource() {
+        let report = UseCaseTestIsolationAudit.inspect(
+            sources: [.init(path: "UseCase.swift", text: Self.client + "\n" + Self.liveExtension)],
+            tests: [.init(path: "Tests.swift", text: "let subject = FetchUseCase.liveValue")]
+        )
+        #expect(report.provenSingletonTypes == 1)
+        #expect(report.candidateReferences == 1)
+        #expect(report.findings.count == 1)
+    }
+
+    @Test("An explicit Self.live call and qualified dependency conformance and property wrapper are recognized")
+    func supportsQualifiedSourceForms() {
+        let implementation = Self.liveExtension
+            .replacingOccurrences(of: "= .live()", with: "= Self.live()")
+            .replacingOccurrences(of: ": DependencyKey", with: ": Dependencies.DependencyKey")
+            .replacingOccurrences(of: "@Dependency(", with: "@Dependencies.Dependency(")
+        let report = audit("let subject = FetchUseCase.liveValue", implementation: implementation)
+        #expect(report.provenSingletonTypes == 1)
+        #expect(report.candidateReferences == 1)
+        #expect(report.unprovenReferences == 0)
+        #expect(report.findings.count == 1)
+    }
+
+    @Test("Each direct reference is reported in deterministic path and source order, including calls through a liveValue member")
+    func ordersEveryReferenceInSuppliedTestFiles() throws {
+        let report = UseCaseTestIsolationAudit.inspect(
+            sources: [
+                .init(path: "ZLive.swift", text: Self.liveExtension),
+                .init(path: "AClient.swift", text: Self.client),
+            ],
+            tests: [
+                .init(path: "Tests/Z.swift", text: "let z = FetchUseCase.liveValue"),
+                .init(path: "Tests/A.swift", text: """
+                func helper() async {
+                    let a = FetchUseCase.liveValue
+                    let b = await FetchUseCase.liveValue.fetch()
+                }
+                """),
+            ]
+        )
+        #expect(report.provenSingletonTypes == 1)
+        #expect(report.candidateReferences == 3)
+        #expect(report.unprovenReferences == 0)
+        #expect(report.findings.map(\.path) == ["Tests/A.swift", "Tests/A.swift", "Tests/Z.swift"])
+        #expect(report.findings.map(\.line) == [2, 3, 1])
+        #expect(report.findings.allSatisfy { $0.column > 0 && $0.typeName == "FetchUseCase" })
+        let encoded = try JSONEncoder().encode(report.findings)
+        let decoded = try JSONDecoder().decode([UseCaseTestIsolationFinding].self, from: encoded)
+        #expect(decoded == report.findings)
+    }
+
+    @Test("An empty input and a source without any test references produce no findings")
+    func countsOnlyReferencesFromSuppliedTests() {
+        let empty = UseCaseTestIsolationAudit.inspect(sources: [], tests: [])
+        #expect(empty.provenSingletonTypes == 0)
+        #expect(empty.candidateReferences == 0)
+        #expect(empty.unprovenReferences == 0)
+        #expect(empty.findings.isEmpty)
+
+        let report = audit("func helper() { }", implementation: Self.liveExtension + "\nlet outside = FetchUseCase.liveValue")
+        #expect(report.provenSingletonTypes == 1)
+        #expect(report.candidateReferences == 0)
+        #expect(report.unprovenReferences == 0)
+        #expect(report.findings.isEmpty)
+    }
+
+    @Test("Stateless factories, computed properties, uncaptured actors and local dependencies are not proof", arguments: [
+        Self.liveExtension.replacingOccurrences(
+            of: "static let liveValue: Self = .live()",
+            with: "static var liveValue: Self { .live() }"
+        ),
+        Self.liveExtension.replacingOccurrences(
+            of: "static let liveValue: Self = .live()",
+            with: "static let liveValue: Self = Self(fetch: { 1 })"
+        ),
+        Self.liveExtension.replacingOccurrences(
+            of: "return Self(fetch: { await actor.fetch() })",
+            with: "return Self(fetch: { 1 })"
+        ),
+        Self.liveExtension.replacingOccurrences(
+            of: "return Self(fetch: { await actor.fetch() })",
+            with: "return Self(fetch: { let actor = OtherActor(); return await actor.fetch() })"
+        ),
+        Self.liveExtension.replacingOccurrences(
+            of: #"@Dependency(\.remote) var remote"#,
+            with: "let remote = RemoteClient()"
+        ),
+        Self.liveExtension.replacingOccurrences(
+            of: #"@Dependency(\.remote) var remote"#,
+            with: #"@Dependency(\.remote) static var remote"#
+        ),
+        Self.liveExtension.replacingOccurrences(
+            of: "@Dependency(\\.remote) var remote\n\n        func fetch() async -> Int {",
+            with: "func fetch() async -> Int {\n            @Dependency(\\.remote) var remote"
+        ),
+        Self.liveExtension.replacingOccurrences(
+            of: "static let liveValue: Self = .live()",
+            with: "static let liveValue: Self = .live(mode: .test)"
+        ),
+        "",
+    ])
+    func doesNotInferInsufficientEvidence(implementation: String) {
+        let report = audit("let subject = FetchUseCase.liveValue", implementation: implementation)
+        #expect(report.provenSingletonTypes == 0)
+        #expect(report.candidateReferences == 1)
+        #expect(report.unprovenReferences == 1)
+        #expect(report.findings.isEmpty)
+    }
+
+    @Test("An unrelated declaration or an ambiguous duplicate use case is not a proven dependency client")
+    func doesNotGuessAcrossDuplicateSymbols() {
+        let unrelated = audit("let subject = FetchUseCase.liveValue", client: "struct FetchUseCase {}")
+        #expect(unrelated.provenSingletonTypes == 0)
+        #expect(unrelated.unprovenReferences == 1)
+        #expect(unrelated.findings.isEmpty)
+
+        let duplicate = UseCaseTestIsolationAudit.inspect(
+            sources: [
+                .init(path: "Client.swift", text: Self.client),
+                .init(path: "Live.swift", text: Self.liveExtension),
+                .init(path: "AnotherClient.swift", text: Self.client),
+            ],
+            tests: [.init(path: "Tests.swift", text: "let subject = FetchUseCase.liveValue")]
+        )
+        #expect(duplicate.provenSingletonTypes == 0)
+        #expect(duplicate.candidateReferences == 1)
+        #expect(duplicate.unprovenReferences == 1)
+        #expect(duplicate.findings.isEmpty)
+
+        let ambiguousExtension = UseCaseTestIsolationAudit.inspect(
+            sources: [
+                .init(path: "Client.swift", text: Self.client),
+                .init(path: "Live.swift", text: Self.liveExtension),
+                .init(path: "OtherLive.swift", text: Self.liveExtension),
+            ],
+            tests: [.init(path: "Tests.swift", text: "let subject = FetchUseCase.liveValue")]
+        )
+        #expect(ambiguousExtension.provenSingletonTypes == 0)
+        #expect(ambiguousExtension.unprovenReferences == 1)
+        #expect(ambiguousExtension.findings.isEmpty)
+    }
+
+    @Test("Comments, strings, runtime instance properties, fresh factories and unknown module qualifiers are not direct type references")
+    func ignoresNonReferences() {
+        let report = audit(#"""
+        // FetchUseCase.liveValue
+        /* FetchUseCase.liveValue */
+        let source = "FetchUseCase.liveValue"
+        let instance = useCase.liveValue
+        let fresh = FetchUseCase.live()
+        let external = OtherModule.FetchUseCase.liveValue
+        """#)
+        #expect(report.provenSingletonTypes == 1)
+        #expect(report.candidateReferences == 0)
+        #expect(report.unprovenReferences == 0)
+        #expect(report.findings.isEmpty)
+    }
+
+    @Test("An unfamiliar use case suffix remains an unproven candidate, not a finding")
+    func countsUnknownTypesWithoutReporting() {
+        let report = audit("let subject = UnknownUseCase.liveValue")
+        #expect(report.provenSingletonTypes == 1)
+        #expect(report.candidateReferences == 1)
+        #expect(report.unprovenReferences == 1)
+        #expect(report.findings.isEmpty)
+    }
+
+    @Test("A local variable, parameter or nested type shadow prevents attribution to the proven source type", arguments: [
+        """
+        func helper() {
+            let FetchUseCase = fake
+            _ = FetchUseCase.liveValue
+        }
+        """,
+        """
+        func helper(FetchUseCase: FakeClient) {
+            _ = FetchUseCase.liveValue
+        }
+        """,
+        """
+        struct Container {
+            struct FetchUseCase {}
+            func helper() {
+                _ = FetchUseCase.liveValue
+            }
+        }
+        """,
+    ])
+    func excludesProvenLexicalShadow(test: String) {
+        let report = audit(test)
+        #expect(report.provenSingletonTypes == 1)
+        #expect(report.findings.isEmpty)
+    }
+
+    @Test("A shadow inside one function cannot suppress an unshadowed direct reference elsewhere")
+    func shadowIsNotGlobal() throws {
+        let report = audit("""
+        func shadowed() {
+            let FetchUseCase = fake
+            _ = FetchUseCase.liveValue
+        }
+        func legitimate() {
+            _ = FetchUseCase.liveValue
+        }
+        """)
+        #expect(report.provenSingletonTypes == 1)
+        #expect(report.findings.count == 1)
+        let finding = try #require(report.findings.first)
+        #expect(finding.line == 6)
+    }
+}
