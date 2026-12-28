@@ -22,7 +22,7 @@ mise use -g github:Ryu0118/my-tca-linter
 
 ### Build from source
 
-Requires Swift 6.2+ and macOS 15+.
+Requires Swift 6.2+ on macOS 15+ or supported Linux distributions.
 
 ```bash
 git clone https://github.com/Ryu0118/my-tca-linter.git
@@ -78,6 +78,53 @@ This command is explicit rather than a normal per-file lint rule because the res
 multiple source and test files. It avoids the per-file cache so changing a fixture or reducer cannot
 reuse stale cross-file evidence. Ordinary lint invocations and their YAML configuration are unchanged.
 
+## Compiler build-cost audit (opt-in)
+
+Profiling actual compiler work and detecting risky source structures are different tasks.
+Run a separate profiling build of the Swift targets you want to inspect, with one or more of these
+frontend flags:
+
+```text
+-Xfrontend -debug-time-function-bodies
+-Xfrontend -debug-time-expression-type-checking
+-Xfrontend -warn-long-function-bodies=100
+-Xfrontend -warn-long-expression-type-checking=100
+```
+
+Capture compiler text output (stdout and stderr), then audit it against the exact source checkout
+used in that build:
+
+```bash
+my-tca-linter build-cost-audit \
+  --root /path/to/project \
+  --log compiler-timings.log \
+  --log second-build.log \
+  --threshold-ms 100
+```
+
+The default threshold is 100 ms, inclusive. Paths in the logs must be absolute within the supplied
+source root or relative to that root. The command can run on Linux using saved logs; it does not
+invoke the compiler, change sources, or enable profiling in ordinary lint/builds.
+
+The JSON report ranks measured locations, identifying their enclosing syntactic Reducer and whether
+they are inside a `Reduce` call. `reducerSummaries` groups above-threshold observations by relative
+file path and qualified reducer name, reporting the maximum function-body and expression time
+separately. Extensions in other files remain separate. Repeated observations of the same path, line,
+column and category use the maximum, never a sum. Function-body and expression timings overlap and must not be added
+together. Counts distinguish raw records, deduplicated records, rejected paths, unmatched locations
+and unrecognized diagnostics; above-threshold unmatched evidence has its own list. Generated or
+external source paths are not attributed to user-authored reducers. Missing files, stale locations and
+unresolved contexts are not evidence of a fast build. Invalid inputs or no recognizable timings
+exit 2; a valid report is advisory, even when it includes slow locations.
+
+These are compiler **type-check** measurements, not end-to-end build times: they exclude other
+work such as dependency resolution, macro processing not included in the timed operation, SIL and
+LLVM code generation, and incremental build scheduling. Use the same checkout and compiler
+configuration when comparing builds. Consult the
+[Swift compiler performance guide](https://github.com/swiftlang/swift/blob/swift-6.2-RELEASE/docs/CompilerPerformance.md).
+Scope profiling flags to the intended targets rather than changing flags on every dependency or
+on regular production builds.
+
 ## Rules
 
 | Rule ID | Severity | Description |
@@ -88,6 +135,7 @@ reuse stale cross-file evidence. Ordinary lint invocations and their YAML config
 | `tca-view-reducer-same-file` | error | Flags a single file that declares both a SwiftUI `View` and a TCA Reducer |
 | `tca-run-single-dependency-call` | error | Flags a `.run` effect that performs more than one UseCase/Client call inside a TCA Reducer |
 | `tca-action-case-convention` | error | Flags root Reducer `Action` cases that are neither a category (`view`/`internalAction`/`delegate`), a child Reducer scope, a presentation, nor the `BindableAction` binding requirement |
+| `tca-explicit-reduce-types-in-composition` | error | Requires explicit typing for large inferred `Reduce` closures composed with `.ifLet` |
 
 ### tca-binding-anti-pattern
 
@@ -279,6 +327,64 @@ rules:
     additional_allowed_case_names: ["legacy"]
 ```
 
+### tca-explicit-reduce-types-in-composition
+
+An inferred `Reduce` closure and a long chain of generic child reducer modifiers can put a large
+expression into the Swift constraint solver. Explicit state/action types create a typing boundary
+without changing child routing, ordering, or effect behavior.
+
+The default **error** fires for an inferred closure in a recognizable Reducer context when either:
+
+- At least **6** contiguous TCA-shaped `.ifLet(stateKeyPath, action: actionKeyPath)` calls follow it.
+- At least **3** such calls follow it and its largest direct switch of the closure's action
+  parameter has **40** or more arms.
+
+Counts are syntactic: a comma-separated pattern list or default counts as one arm; inner
+switches, unrelated calls, and separate expressions are not added together. Only `Reduce` and
+`ComposableArchitecture.Reduce` calls in a named `@Reducer` or Reducer-conforming type (or its
+recognizable same-file extension) are inspected. Fully explicit generic arguments, fully typed closure
+parameters, typed function references, and standalone closures are not flagged. Type placeholders
+(`_`) still require inference and do not count as explicit typing.
+
+```swift
+// In a composition meeting the thresholds:
+Reduce { state, action in
+    // ...
+}
+.ifLet(\.child, action: \.child) { Child() }
+// ...more .ifLet modifiers
+
+// Prefer explicit State and Action types appropriate to this Reduce:
+Reduce<State, Action> { state, action in
+    // same logic
+}
+.ifLet(\.child, action: \.child) { Child() }
+// ...same modifiers in the same order
+```
+
+A typed helper such as `Reduce<State, Action>(handleAction)` is another option. Do not convert a
+composed reducer into a direct `reduce(into:action:)` implementation or reorder child modifiers
+just to silence lint: those changes can alter reducer composition. This rule has no autofix.
+
+Individual defaults can be overridden with positive thresholds and an explicit severity:
+
+```yaml
+rules:
+  tca-explicit-reduce-types-in-composition:
+    args:
+      min_modifier_chain: 6
+      min_large_switch_modifier_chain: 3
+      min_action_switch_cases: 40
+      severity: error
+```
+
+This is a conservative, SwiftSyntax-only structural rule, not a type-checker's prediction.
+It skips obvious local shadows but does not perform semantic symbol or overload resolution,
+resolve type aliases or computed key paths, recognize other modifier kinds, or inspect cross-file
+reducer extensions. The thresholds identify candidate inference patterns;
+passing the rule does not guarantee a fast compile. The separate `build-cost-audit` command
+consumes actual compiler measurements.
+
 ## Usage
 
 ### Run the linter
@@ -312,7 +418,7 @@ rules:
 ## Requirements
 
 - Swift 6.2+
-- macOS 15+
+- macOS 15+ or supported Linux distributions
 
 ## License
 

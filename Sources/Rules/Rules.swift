@@ -10,4 +10,5 @@ public let rules = RuleSet {
     tcaViewReducerSameFileRule
     tcaRunSingleDependencyCallRule
     tcaActionCaseConventionRule
+    tcaExplicitReduceTypesInCompositionRule
 }
