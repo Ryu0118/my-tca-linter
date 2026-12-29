@@ -66,7 +66,11 @@ struct UseCaseTestIsolationAuditCommandTests {
         #expect(report.unprovenReferences == 0)
         let finding = try #require(report.findings.first)
         #expect(report.findings.count == 1)
-        #expect(finding.path == test)
+        // Darwin directory enumeration may spell /var as /private/var. Compare the
+        // canonical file identity used by the audit's deduplication, not path aliases.
+        let reportedFile = URL(filePath: finding.path).standardizedFileURL.resolvingSymlinksInPath()
+        let expectedFile = URL(filePath: test).standardizedFileURL.resolvingSymlinksInPath()
+        #expect(reportedFile.path(percentEncoded: false) == expectedFile.path(percentEncoded: false))
         #expect(finding.line == 1)
         #expect(finding.column > 0)
         #expect(finding.typeName == "ExampleUseCase")
