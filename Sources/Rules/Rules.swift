@@ -11,4 +11,7 @@ public let rules = RuleSet {
     tcaRunSingleDependencyCallRule
     tcaActionCaseConventionRule
     tcaExplicitReduceTypesInCompositionRule
+    tcaStateDeterministicDefaultsRule
+    tcaReducerMacroLegacyArgumentsRule
+    tcaReducerMacroPublicExtensionRule
 }

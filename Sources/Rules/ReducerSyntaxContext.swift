@@ -50,7 +50,7 @@ struct ReducerSyntaxContext {
         }) ?? false
     }
 
-    fileprivate static func qualifiedName(of node: Syntax) -> String? {
+    static func qualifiedName(of node: Syntax) -> String? {
         if let declaration = node.as(ExtensionDeclSyntax.self) {
             return typeName(declaration.extendedType)
         }
