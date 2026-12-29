@@ -43,8 +43,20 @@ public enum DependencyAudit {
         let index = SourceIndex(sources: sources)
         let reducerCounts = Dictionary(grouping: index.reducers, by: { $0 })
         let calls = Dictionary(grouping: index.calls, by: { $0.key.reducer })
+        let ambiguousReducers = index.ambiguousReducers
+        // Gather suite setup and uses in one parse per file. Retain only compact
+        // indexes, not every test AST, while resolving cross-file setup.
+        let suiteSetup = SuiteSetupCollector()
+        let testNestedTypes = NestedTypeCollector()
+        let testIndexes = tests.map { source in
+            let file = Parser.parse(source: source.text)
+            suiteSetup.walk(file)
+            testNestedTypes.walk(file)
+            return TestIndex(source, file: file)
+        }
+        let nestedTypeOwners = index.nestedTypeOwners.merging(testNestedTypes.ownersByName) { $0.union($1) }
         var report = DependencyAuditReport()
-        for index in tests.map(TestIndex.init) {
+        for index in testIndexes {
             report.testFunctions += index.testFunctions
             report.withActionEvidence += index.withActionEvidence
             report.withoutActionEvidence += index.testFunctions - index.withActionEvidence
@@ -53,11 +65,16 @@ public enum DependencyAudit {
                 func finding(_ kind: DependencyAuditFinding.Kind, _ message: String) -> DependencyAuditFinding {
                     DependencyAuditFinding(kind: kind, path: index.path, line: use.line, message: "\(context): \(message)")
                 }
-                guard let reducer = use.reducer, reducerCounts[reducer]?.count == 1, let action = use.action else {
+                guard let reducer = use.reducer, reducerCounts[reducer]?.count == 1,
+                      !ambiguousReducers.contains(reducer),
+                      nestedTypeOwners[reducer]?.contains(where: { isWithin(use.owner, $0) }) != true,
+                      let action = use.action else {
                     report.unknown += 1
                     report.findings.append(finding(.unknown, "Could not resolve the TestStore reducer or action in supplied sources."))
                     continue
                 }
+                let uncertainFixture = use.fixture.unknown
+                    || suiteSetup.owners.contains(where: { isWithin(use.owner, $0) })
                 let allCalls = calls[reducer] ?? []
                 let applicable = allCalls.filter { $0.key.action == action }
                 var seen = Set<Endpoint>()
@@ -70,7 +87,7 @@ public enum DependencyAudit {
                         (endpoint.name.isEmpty && use.fixture.wholeClients.contains(endpoint.client)) {
                         report.checked += 1
                         report.overridden += 1
-                    } else if !call.certain || use.fixture.unknown ||
+                    } else if !call.certain || uncertainFixture ||
                         use.fixture.wholeClients.contains(endpoint.client) ||
                         use.fixture.wholeClients.contains(where: { $0.kind != endpoint.client.kind }) ||
                         use.fixture.overrides.contains(where: {
@@ -89,7 +106,7 @@ public enum DependencyAudit {
                     report.unknown += 1
                     report.findings.append(finding(.unknown, "\(reducer) has unassociated dependency accesses: \(unresolved.joined(separator: ", ")). Check helper and child action paths."))
                 }
-                if applicable.isEmpty && use.fixture.unknown {
+                if applicable.isEmpty && uncertainFixture {
                     report.unknown += 1
                     report.findings.append(finding(.unknown, "TestStore fixture or dependency scope could not be resolved."))
                 }
@@ -276,18 +293,37 @@ private func straightLine(_ item: CodeBlockItemSyntax) -> Bool {
 private struct SourceIndex {
     let calls: [DependencyCall]
     let reducers: [String]
+    let ambiguousReducers: Set<String>
+    let nestedTypeOwners: [String: Set<String>]
 
     init(sources: [DependencyAuditSource]) {
         let snapshots = sources.map { source in
             let file = Parser.parse(source: source.text)
             return (file: file, converter: SourceLocationConverter(fileName: source.path, tree: file))
         }
+        let nested = NestedTypeCollector()
+        for snapshot in snapshots {
+            nested.walk(snapshot.file)
+        }
+        nestedTypeOwners = nested.ownersByName
         let declarations = snapshots.flatMap { snapshot in
             snapshot.file.statements.compactMap { item in
                 item.item.as(StructDeclSyntax.self).map { ($0, snapshot.converter) }
             }
         }
-        let groups = Dictionary(grouping: declarations, by: { $0.0.name.text })
+        let nominalNames = snapshots.flatMap { snapshot in
+            snapshot.file.statements.compactMap { item -> String? in
+                let syntax = item.item
+                if let type = syntax.as(StructDeclSyntax.self) { return type.name.text }
+                if let type = syntax.as(EnumDeclSyntax.self) { return type.name.text }
+                if let type = syntax.as(ClassDeclSyntax.self) { return type.name.text }
+                if let type = syntax.as(ActorDeclSyntax.self) { return type.name.text }
+                if let type = syntax.as(ProtocolDeclSyntax.self) { return type.name.text }
+                return syntax.as(TypeAliasDeclSyntax.self)?.name.text
+            }
+        }
+        let ambiguous = Set(Dictionary(grouping: nominalNames, by: { $0 })
+            .filter { $0.value.count > 1 }.keys)
         let extensions = snapshots.flatMap { snapshot in
             snapshot.file.statements.compactMap { item in
                 item.item.as(ExtensionDeclSyntax.self).map { ($0, snapshot.converter) }
@@ -303,7 +339,7 @@ private struct SourceIndex {
                       }) == true else { continue }
             names.append(reducer)
             // Unqualified extension names cannot be safely resolved when duplicate types are supplied.
-            guard groups[reducer]?.count == 1 else { continue }
+            guard !ambiguous.contains(reducer) else { continue }
             let aliases = declaration.memberBlock.members
                 .compactMap { $0.decl.as(VariableDeclSyntax.self) }.compactMap(dependency)
             let grouped = Dictionary(grouping: aliases, by: \.alias)
@@ -331,6 +367,7 @@ private struct SourceIndex {
         }
         calls = result
         reducers = names
+        ambiguousReducers = ambiguous
     }
 }
 
@@ -458,30 +495,31 @@ private final class DependencyCallVisitor: SyntaxVisitor {
                list.prefix(while: { $0.position < current.position }).contains(where: { item in
                    if let variable = item.item.as(VariableDeclSyntax.self) {
                        return variable.bindings.contains {
-                           $0.pattern.tokens(viewMode: .sourceAccurate).contains { $0.text == receiver }
+                           hasBindingNamed(receiver, in: $0.pattern)
                        }
                    }
                    if let guardStmt = item.item.as(GuardStmtSyntax.self) {
-                       return guardStmt.conditions.tokens(viewMode: .sourceAccurate).contains { $0.text == receiver }
+                       return bindsReceiver(receiver, in: guardStmt.conditions)
                    }
                    return false
                }) {
                 return true
             }
             if let conditional = parent.as(IfExprSyntax.self),
-               conditional.conditions.tokens(viewMode: .sourceAccurate).contains(where: { $0.text == receiver }) {
+               bindsReceiver(receiver, in: conditional.conditions) {
                 return true
             }
             if let loop = parent.as(ForStmtSyntax.self),
-               loop.pattern.tokens(viewMode: .sourceAccurate).contains(where: { $0.text == receiver }) {
+               hasBindingNamed(receiver, in: loop.pattern) {
                 return true
             }
             if let loop = parent.as(WhileStmtSyntax.self),
-               loop.conditions.tokens(viewMode: .sourceAccurate).contains(where: { $0.text == receiver }) {
+               bindsReceiver(receiver, in: loop.conditions) {
                 return true
             }
             if let switchCase = parent.as(SwitchCaseSyntax.self),
-               switchCase.label.tokens(viewMode: .sourceAccurate).contains(where: { $0.text == receiver }) {
+               let label = switchCase.label.as(SwitchCaseLabelSyntax.self),
+               label.caseItems.contains(where: { hasBindingNamed(receiver, in: $0.pattern) }) {
                 return true
             }
             if let closure = parent.as(ClosureExprSyntax.self),
@@ -497,6 +535,25 @@ private final class DependencyCallVisitor: SyntaxVisitor {
             current = parent
         }
         return false
+    }
+
+    /// An expression such as guard client.isEnabled or case .client does not bind a local.
+    private func bindsReceiver(_ receiver: String, in conditions: ConditionElementListSyntax) -> Bool {
+        conditions.contains { condition in
+            if let binding = condition.condition.as(OptionalBindingConditionSyntax.self) {
+                return hasBindingNamed(receiver, in: binding.pattern)
+            }
+            if let matching = condition.condition.as(MatchingPatternConditionSyntax.self) {
+                return hasBindingNamed(receiver, in: matching.pattern)
+            }
+            return false
+        }
+    }
+
+    private func hasBindingNamed(_ receiver: String, in pattern: PatternSyntax) -> Bool {
+        let visitor = BindingIdentifierVisitor(name: receiver)
+        visitor.walk(pattern)
+        return visitor.found
     }
 
     private func topLevelAction(_ switchCase: SwitchCaseSyntax, requireStraightLine: Bool) -> String? {
@@ -591,8 +648,26 @@ private final class DependencyCallVisitor: SyntaxVisitor {
     }
 }
 
+/// IdentifierPatternSyntax represents a binding; enum member names and
+/// associated-value labels are expressions/tokens, not local variables.
+private final class BindingIdentifierVisitor: SyntaxVisitor {
+    let name: String
+    var found = false
+
+    init(name: String) {
+        self.name = name
+        super.init(viewMode: .sourceAccurate)
+    }
+
+    override func visit(_ node: IdentifierPatternSyntax) -> SyntaxVisitorContinueKind {
+        if node.identifier.text == name { found = true }
+        return .skipChildren
+    }
+}
+
 private struct TestUse {
     let testName: String
+    let owner: String
     let reducer: String?
     let action: String?
     let operation: String
@@ -605,6 +680,12 @@ private struct Fixture {
     var overrides: Set<Endpoint> = []
     var wholeClients: Set<Client> = []
     var unknown = false
+
+    mutating func invalidateEvidence() {
+        overrides.removeAll()
+        wholeClients.removeAll()
+        unknown = true
+    }
 
     mutating func apply(_ other: Fixture) {
         for client in other.wholeClients {
@@ -689,10 +770,123 @@ private func lexicalOwner(_ node: Syntax) -> String {
     while let current = cursor {
         if let declaration = current.as(StructDeclSyntax.self) { names.insert(declaration.name.text, at: 0) }
         if let declaration = current.as(ClassDeclSyntax.self) { names.insert(declaration.name.text, at: 0) }
+        if let declaration = current.as(EnumDeclSyntax.self) { names.insert(declaration.name.text, at: 0) }
+        if let declaration = current.as(ActorDeclSyntax.self) { names.insert(declaration.name.text, at: 0) }
         if let declaration = current.as(ExtensionDeclSyntax.self) { names.insert(declaration.extendedType.trimmedDescription, at: 0) }
         cursor = current.parent
     }
     return names.joined(separator: ".")
+}
+
+private func isWithin(_ owner: String, _ ancestor: String) -> Bool {
+    owner == ancestor || owner.hasPrefix(ancestor + ".")
+}
+
+/// Nested names may hide a top-level reducer in an unqualified TestStore
+/// initializer. We do not attempt to resolve the nested reducer itself.
+private final class NestedTypeCollector: SyntaxVisitor {
+    var ownersByName: [String: Set<String>] = [:]
+
+    init() { super.init(viewMode: .sourceAccurate) }
+
+    override func visit(_ node: StructDeclSyntax) -> SyntaxVisitorContinueKind {
+        record(node.name.text, at: Syntax(node))
+        return .visitChildren
+    }
+
+    override func visit(_ node: EnumDeclSyntax) -> SyntaxVisitorContinueKind {
+        record(node.name.text, at: Syntax(node))
+        return .visitChildren
+    }
+
+    override func visit(_ node: ClassDeclSyntax) -> SyntaxVisitorContinueKind {
+        record(node.name.text, at: Syntax(node))
+        return .visitChildren
+    }
+
+    override func visit(_ node: ActorDeclSyntax) -> SyntaxVisitorContinueKind {
+        record(node.name.text, at: Syntax(node))
+        return .visitChildren
+    }
+
+    override func visit(_ node: TypeAliasDeclSyntax) -> SyntaxVisitorContinueKind {
+        record(node.name.text, at: Syntax(node))
+        return .skipChildren
+    }
+
+    override func visit(_ node: CodeBlockSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
+    override func visit(_ node: ClosureExprSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
+
+    private func record(_ name: String, at node: Syntax) {
+        let owner = lexicalOwner(node)
+        if !owner.isEmpty { ownersByName[name, default: []].insert(owner) }
+    }
+}
+
+/// A same-named suite in another supplied module may make evidence uncertain,
+/// but must not be used to fabricate a definite override or omission.
+private final class SuiteSetupCollector: SyntaxVisitor {
+    var owners: Set<String> = []
+
+    init() { super.init(viewMode: .sourceAccurate) }
+
+    override func visit(_ node: StructDeclSyntax) -> SyntaxVisitorContinueKind {
+        record(name: node.name.text, at: Syntax(node), attributes: node.attributes, members: node.memberBlock.members)
+        return .visitChildren
+    }
+
+    override func visit(_ node: ClassDeclSyntax) -> SyntaxVisitorContinueKind {
+        record(name: node.name.text, at: Syntax(node), attributes: node.attributes, members: node.memberBlock.members)
+        return .visitChildren
+    }
+
+    override func visit(_ node: EnumDeclSyntax) -> SyntaxVisitorContinueKind {
+        record(name: node.name.text, at: Syntax(node), attributes: node.attributes, members: node.memberBlock.members)
+        return .visitChildren
+    }
+
+    override func visit(_ node: ExtensionDeclSyntax) -> SyntaxVisitorContinueKind {
+        record(name: node.extendedType.trimmedDescription, at: Syntax(node),
+               attributes: node.attributes, members: node.memberBlock.members)
+        return .visitChildren
+    }
+
+    override func visit(_ node: FunctionDeclSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
+
+    private func record(
+        name: String, at node: Syntax, attributes: AttributeListSyntax, members: MemberBlockItemListSyntax
+    ) {
+        guard mayInstallDependencies(attributes: attributes, members: members) else { return }
+        let parent = lexicalOwner(node)
+        owners.insert(parent.isEmpty ? name : parent + "." + name)
+    }
+}
+
+private func mayInstallDependencies(
+    attributes: AttributeListSyntax?, members: MemberBlockItemListSyntax? = nil
+) -> Bool {
+    if members?.contains(where: { $0.decl.is(InitializerDeclSyntax.self) }) == true { return true }
+    return attributes?.compactMap({ $0.as(AttributeSyntax.self) }).contains { attr in
+        ["Suite", "Test", "Testing.Suite", "Testing.Test"].contains(attr.attributeName.trimmedDescription)
+            && attr.tokens(viewMode: .sourceAccurate).contains { ["dependency", "dependencies"].contains($0.text) }
+    } == true
+}
+
+/// Detect alternative return paths without following nested closures or declarations.
+private final class FactoryReturnVisitor: SyntaxVisitor {
+    var found = false
+    init() { super.init(viewMode: .sourceAccurate) }
+
+    override func visit(_ node: ReturnStmtSyntax) -> SyntaxVisitorContinueKind {
+        found = true
+        return .skipChildren
+    }
+
+    override func visit(_ node: ClosureExprSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
+    override func visit(_ node: FunctionDeclSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
+    override func visit(_ node: StructDeclSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
+    override func visit(_ node: ClassDeclSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
+    override func visit(_ node: EnumDeclSyntax) -> SyntaxVisitorContinueKind { .skipChildren }
 }
 
 private struct FactoryKey: Hashable {
@@ -709,6 +903,7 @@ private final class FactoryCollector: SyntaxVisitor {
         guard let body = node.body else { return .skipChildren }
         var values: [String: Fixture] = [:]
         var result: Fixture?
+        var hasAlternativeReturn = false
         for item in body.statements {
             if let variable = item.item.as(VariableDeclSyntax.self), variable.bindings.count == 1,
                let binding = variable.bindings.first,
@@ -733,14 +928,32 @@ private final class FactoryCollector: SyntaxVisitor {
             }
             if let returned = item.item.as(ReturnStmtSyntax.self)?.expression {
                 result = directStore(returned) ?? name(returned).flatMap { values[$0] }
+                if hasAlternativeReturn {
+                    // These overrides belong only to the last return, not the
+                    // unresolved return path selected by the caller.
+                    result?.invalidateEvidence()
+                }
                 break
             }
             if body.statements.count == 1, let expression = item.item.as(ExprSyntax.self) {
                 result = directStore(expression)
                 break
             }
-            // Other statements can escape a locally constructed store or configure it indirectly.
-            for key in Array(values.keys) { values[key]?.unknown = true }
+            // A prior conditional return means the final fixture is not necessarily
+            // the one returned at the test call site.
+            let returns = FactoryReturnVisitor()
+            returns.walk(item)
+            hasAlternativeReturn = hasAlternativeReturn || returns.found
+            // A statement that can replace or escape a store invalidates its
+            // earlier explicit evidence. Later assignments can establish it again.
+            let names = Set(item.tokens(viewMode: .sourceAccurate).map(\.text))
+            for key in Array(values.keys) {
+                if names.contains(key) {
+                    values[key]?.invalidateEvidence()
+                } else {
+                    values[key]?.unknown = true
+                }
+            }
         }
         let key = FactoryKey(owner: lexicalOwner(Syntax(node)), name: node.name.text)
         factories[key, default: []].append(result)
@@ -754,9 +967,8 @@ private struct TestIndex {
     let testFunctions: Int
     let withActionEvidence: Int
 
-    init(_ source: DependencyAuditSource) {
+    init(_ source: DependencyAuditSource, file: SourceFileSyntax) {
         path = source.path
-        let file = Parser.parse(source: source.text)
         let factories = FactoryCollector()
         factories.walk(file)
         let visitor = TestVisitor(
@@ -788,10 +1000,11 @@ private final class TestVisitor: SyntaxVisitor {
               let body = node.body else { return .skipChildren }
         testFunctions += 1
         let start = uses.count
+        let owner = lexicalOwner(Syntax(node))
         var inherited = Fixture()
         inherited.unknown = hasInheritedSetup(in: Syntax(node))
         var stores: [String: Fixture] = [:]
-        scan(body.statements, testName: node.name.text, owner: lexicalOwner(Syntax(node)), inherited: inherited, stores: &stores)
+        scan(body.statements, testName: node.name.text, owner: owner, inherited: inherited, stores: &stores)
         if uses[start...].contains(where: { $0.reducer != nil && $0.action != nil }) {
             withActionEvidence += 1
         }
@@ -811,7 +1024,7 @@ private final class TestVisitor: SyntaxVisitor {
                 var local = stores
                 scan(block.body.statements, testName: testName, owner: owner, inherited: ambient, stores: &local)
                 let names = Set(block.tokens(viewMode: .sourceAccurate).map(\.text))
-                for key in Array(stores.keys) where names.contains(key) { stores[key]?.unknown = true }
+                for key in Array(stores.keys) where names.contains(key) { stores[key]?.invalidateEvidence() }
                 continue
             }
             if let variable = item.item.as(VariableDeclSyntax.self),
@@ -858,7 +1071,7 @@ private final class TestVisitor: SyntaxVisitor {
                     let root = typeName(m.base)
                     if let root, let fixture = stores[root] {
                         uses.append(TestUse(
-                            testName: testName, reducer: fixture.reducer,
+                            testName: testName, owner: owner, reducer: fixture.reducer,
                             action: call.arguments.first.flatMap { actionName($0.expression) },
                             operation: m.name,
                             line: converter.location(for: call.positionAfterSkippingLeadingTrivia).line,
@@ -867,7 +1080,7 @@ private final class TestVisitor: SyntaxVisitor {
                         continue
                     }
                     if let root, root.lowercased().hasSuffix("store") {
-                        uses.append(TestUse(testName: testName, reducer: nil,
+                        uses.append(TestUse(testName: testName, owner: owner, reducer: nil,
                             action: call.arguments.first.flatMap { actionName($0.expression) },
                             operation: m.name,
                             line: converter.location(for: call.positionAfterSkippingLeadingTrivia).line,
@@ -885,12 +1098,12 @@ private final class TestVisitor: SyntaxVisitor {
             // Pure declarations and unrelated assertions do not invalidate subsequent direct sends.
             let tokens = Set(item.tokens(viewMode: .sourceAccurate).map(\.text))
             for key in Array(stores.keys) where tokens.contains(key) && !isStateObservation(item, store: key) {
-                stores[key]?.unknown = true
+                stores[key]?.invalidateEvidence()
             }
             // Unsupported nested send/receive paths must not silently appear covered.
             if (tokens.contains("send") || tokens.contains("receive")) &&
                 tokens.contains(where: { $0.lowercased().hasSuffix("store") || stores[$0] != nil }) {
-                uses.append(TestUse(testName: testName, reducer: nil, action: nil, operation: "action",
+                uses.append(TestUse(testName: testName, owner: owner, reducer: nil, action: nil, operation: "action",
                     line: converter.location(for: item.positionAfterSkippingLeadingTrivia).line,
                     fixture: Fixture(unknown: true)))
             }
@@ -930,20 +1143,14 @@ private final class TestVisitor: SyntaxVisitor {
         while let syntax = current {
             let attributes = syntax.as(StructDeclSyntax.self)?.attributes
                 ?? syntax.as(ClassDeclSyntax.self)?.attributes
+                ?? syntax.as(EnumDeclSyntax.self)?.attributes
+                ?? syntax.as(ExtensionDeclSyntax.self)?.attributes
                 ?? syntax.as(FunctionDeclSyntax.self)?.attributes
             let members = syntax.as(StructDeclSyntax.self)?.memberBlock.members
                 ?? syntax.as(ClassDeclSyntax.self)?.memberBlock.members
-            if members?.contains(where: { $0.decl.is(InitializerDeclSyntax.self) }) == true { return true }
-            if let attributes {
-                for attr in attributes.compactMap({ $0.as(AttributeSyntax.self) })
-                    where ["Suite", "Test"].contains(attr.attributeName.trimmedDescription) {
-                    if attr.tokens(viewMode: .sourceAccurate).contains(where: {
-                        ["dependency", "dependencies"].contains($0.text)
-                    }) {
-                        return true
-                    }
-                }
-            }
+                ?? syntax.as(EnumDeclSyntax.self)?.memberBlock.members
+                ?? syntax.as(ExtensionDeclSyntax.self)?.memberBlock.members
+            if mayInstallDependencies(attributes: attributes, members: members) { return true }
             current = syntax.parent
         }
         return false
